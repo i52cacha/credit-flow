@@ -1,0 +1,26 @@
+# Ingeniería de datos (tablas >61M filas + Parquet)
+polars==2.2.0
+pyarrow==26.0.1
+pandas==3.1.2
+numpy==2.5.5
+
+# Modelado, validación y calibración (fijados por compatibilidad .joblib)
+scikit-learn==1.10.0
+lightgbm==4.7.0
+xgboost==3.4.1
+scipy==1.18.1
+joblib==1.6.0
+
+# Explicabilidad (XAI) y auditoría Fairness (EU AI Act)
+shap==0.54.1
+dice-ml==0.12
+fairlearn==0.15.0
+
+# Visualización y aplicación web
+streamlit==1.68.0
+plotly==7.2.0
+matplotlib==3.11.2
+seaborn==0.13.2
+
+# Testing
+pytest==9.2.0

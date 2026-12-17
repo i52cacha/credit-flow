@@ -1,2 +1,138 @@
-# credit-flow
-CreditFlow: Credit risk scoring, cost optimization, SHAP/DiCE explainability &amp; EU AI Act fairness pipeline
+# CreditFlow — Credit Risk Scoring, Explicabilidad y Auditoría EU AI Act
+
+Sistema end-to-end de evaluación de riesgo crediticio construido sobre el dataset **Home Credit Default Risk** (>61 millones de registros distribuidos en 7 tablas relacionales). El proyecto combina ingeniería de características modular sin fuga de datos, modelado con Gradient Boosting, calibración de probabilidades, optimización de umbral por costes asimétricos (€), explicabilidad local/contrafactual (**SHAP + DiCE**), auditoría de equidad (**EU AI Act**) e interfaz interactiva en **Streamlit**.
+
+---
+
+## Estructura del repositorio
+
+```text
+credit-flow/
+├── .github/workflows/
+│   └── ci.yml                               # CI en GitHub Actions (pytest en Python 3.12)
+├── app/
+│   └── streamlit_app.py                     # App interactiva (Scoring, SHAP, DiCE, Fairness)
+├── data/                                    # Ignorado en Git (salvo .gitkeep y demo/)
+│   ├── raw/                                 # CSV originales descargados de Kaggle
+│   ├── interim/                             # Tablas originales convertidas a Parquet (zstd)
+│   ├── processed/                           # features_rol1/2/3.parquet y master_table.parquet
+│   └── demo/                                # Mini-muestra anonimizada para Streamlit Cloud
+├── docs/                                    # Documentación y metadatos de referencia
+│   ├── DATA_CONTRACT.md                     # Reglas técnicas del esquema de datos
+│   ├── DECISIONS.md                         # Registro de decisiones (T01 y futuras fases)
+│   └── HomeCredit_columns_description.md    # Diccionario original de variables
+├── models/                                  # Artefactos locales (.joblib, ignorado en Git)
+├── notebooks/                               # EDA y experimentación por integrante
+├── scripts/                                 # Utilidades CLI puntuales (ingesta y conversión)
+│   └── convert_csv_to_parquet.py            # Conversión única CSV -> Parquet (Polars)
+├── src/                                     # Módulos importables del pipeline
+│   ├── contracts.py                         # Contrato de columnas y validadores de esquema
+│   ├── merge_master.py                      # Ensamblaje del Tablón Maestro (307.511 filas)
+│   └── ...                                  # Modelado, calibración, XAI y fairness
+├── tests/                                   # Suite pytest (contratos, integridad, anti-leakage)
+│   ├── test_contracts.py                    # Validación de contratos por rol
+│   └── test_merge_master.py                 # Validación del ensamblaje y downcast float32
+├── .gitignore
+├── pytest.ini
+├── requirements.txt
+└── README.md
+```
+
+---
+
+## Puesta en marcha (Onboarding del equipo)
+
+### 1. Clonar el repositorio y crear el entorno
+
+Requisitos: **Python 3.12** (recomendado mediante `venv` o `conda create -n entorno_creditflow python=3.12`).
+
+```bash
+git clone https://github.com/i52cacha/credit-flow.git
+cd credit-flow
+python -m venv .venv
+source .venv/bin/activate      # macOS / Linux
+# .venv\Scripts\activate       # Windows
+pip install -r requirements.txt
+```
+
+> **Nota para macOS (Apple Silicon / Intel):** `lightgbm` requiere la librería del sistema OpenMP (`libomp.dylib`). Si al importarlo aparece un error de carga, instálala con uno de estos dos comandos (en Windows y Linux no es necesario):
+> ```bash
+> brew install libomp
+> # Alternativa si usas Conda:
+> # conda install -c conda-forge llvm-openmp -y
+> ```
+
+Comprueba que todas las librerías del entorno cargan correctamente:
+
+```bash
+python -c "import polars, pyarrow, pandas, numpy, sklearn, lightgbm, xgboost, scipy, joblib, shap, dice_ml, fairlearn, streamlit, plotly, matplotlib, seaborn, pytest; print('OK')"
+```
+
+### 2. Preparar los datos en local
+
+Los archivos de datos **no se suben a GitHub** (están en `.gitignore`). Cada integrante debe disponer de ellos en local siguiendo estos dos pasos:
+
+1. **Descargar los archivos `.csv` en `data/raw/`** mediante una de estas opciones:
+   * **Opción A (desde Kaggle):** Descarga el dataset de [Home Credit Default Risk](https://www.kaggle.com/competitions/home-credit-default-risk/data).
+   * **Opción B (desde Drive del equipo):** Descárgalos desde [la carpeta compartida](https://drive.google.com/drive/folders/190-qNoYHs_QwKGxDIRTfCYLtZM6sLzXm).
+
+2. **Convertir los CSV a Parquet** (una única vez, desde la raíz del repositorio):
+  ```bash
+  python scripts/convert_csv_to_parquet.py
+  ```
+
+---
+
+## División de roles y contrato de datos (Fase 1)
+
+Consulta el contrato técnico (especificaciones completas y ejemplos de exportación) en [`docs/DATA_CONTRACT.md`](docs/DATA_CONTRACT.md) y el registro de decisiones del equipo en [`docs/DECISIONS.md`](docs/DECISIONS.md).
+
+Cada integrante trabaja en paralelo sobre sus tablas y exporta su entrega en `data/processed/` respetando las reglas definidas en `src/contracts.py`:
+
+| Rol | Tablas origen | Fichero de salida | Prefijos obligatorios | Fase 2 (Sem. 3–5) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Int. 1 — Solicitudes & Negocio** | `application_train`, `previous_application` | `features_rol1.parquet` | `APP_`, `PREV_` | Calibración (Brier) y matriz de costes (€) |
+| **Int. 2 — Buró & Contrafactuales** | `bureau`, `bureau_balance` | `features_rol2.parquet` | `BUR_`, `BUR_BAL_` | Explicabilidad SHAP, DiCE y demo Streamlit |
+| **Int. 3 — Interno & Ética** | `installments`, `POS_CASH`, `credit_card_balance` | `features_rol3.parquet` | `INS_`, `POS_`, `CC_` | Auditoría Fairness (EU AI Act) y visuales |
+| **Int. 4 — Arquitectura & Core ML** | Ensamblaje `rol1 + rol2 + rol3` | `master_table.parquet` | Todos | Baseline, `pytest`, LightGBM/XGBoost y CI/CD |
+
+### Invariantes obligatorios antes de entregar
+
+1. **Clave primaria:** `SK_ID_CURR` presente, sin nulos y estrictamente único (1 fila por solicitud).
+2. **Cardinalidad:** `features_rol1.parquet` y `master_table.parquet` deben tener exactamente **307.511 filas**. Solo `rol1` puede incluir `TARGET`.
+3. **Nombres:** `UPPER_SNAKE_CASE` ASCII (`^[A-Z0-9_]+$`), sin duplicados y con el prefijo asignado al rol.
+4. **Tipos y limpieza:** flotantes en `float32`, cero infinitos (`±inf → NaN`), sin columnas constantes y sin imputación global (los `NaN` se gestionan en pipeline por fold para evitar *data leakage*).
+5. **Anti-leakage y centinelas:** filtros temporales estrictos (`DAYS_CREDIT <= 0`, `MONTHS_BALANCE <= 0`, `DAYS_INSTALMENT <= 0`) y sustitución de `DAYS_EMPLOYED == 365243` por `NaN` + flag `APP_DAYS_EMPLOYED_ANOM`.
+
+---
+
+## Tests, flujo de trabajo en Git y ejecución
+
+### Ejecutar validación automática
+
+```bash
+pytest
+```
+
+### Flujo de ramas recomendado
+
+1. Crea una rama desde `main` para tu tarea: `git checkout -b feat/rol2-bureau-features`.
+2. Comprueba que `pytest` pasa en verde antes de hacer `push`.
+3. Abre un **Pull Request** hacia `main` para revisión y *merge*.
+4. Nunca subas archivos `.csv`, `.zip`, `.parquet` ni modelos grandes a Git.
+
+### Lanzar la aplicación Streamlit
+
+```bash
+streamlit run app/streamlit_app.py
+```
+
+---
+
+## Hoja de ruta (8 semanas)
+
+* **Semanas 1–2 (Fase 1):** Setup del repositorio, contratos de datos, Baseline (`StratifiedKFold(5)`) e ingeniería paralela de las 7 tablas.
+* **Semana 3:** Ensamblaje del Tablón Maestro (`master_table.parquet`) y entrenamiento de LightGBM / XGBoost V1.
+* **Semanas 4–5 (Fase 2 + Checkpoint Tutor):** Calibración de probabilidades, matriz de costes en €, SHAP + contrafactuales DiCE y auditoría Fairness (EU AI Act).
+* **Semana 6 (Code Freeze):** Integración final en Streamlit Cloud, CI/CD al 100 % y cierre de repositorio `v1.0`.
+* **Semanas 7–8:** Deck ejecutivo, ensayos cronometrados (6 min) y defensa final.

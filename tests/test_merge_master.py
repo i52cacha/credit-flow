@@ -1,0 +1,122 @@
+"""Tests unitarios y de integración sintética para src/merge_master.py."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src import contracts
+from src.contracts import PRIMARY_KEY, TARGET_COL
+from src.merge_master import (
+    build_master_table,
+    check_column_collisions,
+    merge_role_dataframes,
+)
+
+
+def _make_rol1() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            PRIMARY_KEY: np.array([100_001, 100_002, 100_003, 100_004, 100_005], dtype=np.int32),
+            TARGET_COL: np.array([0, 1, 0, 0, 1], dtype=np.int8),
+            "DAYS_EMPLOYED": np.array([-500.0, np.nan, -1200.0, -300.0, -800.0], dtype=np.float32),
+            "APP_DAYS_EMPLOYED_ANOM": np.array([0, 1, 0, 0, 0], dtype=np.int8),
+            "PREV_CNT_APPLICATIONS": np.array([1, 2, 0, 3, 1], dtype=np.int16),
+        }
+    )
+
+
+def _make_rol2() -> pd.DataFrame:
+    # Solo 4 de los 5 clientes tienen historial de buró -> fuerza NaN en LEFT JOIN
+    return pd.DataFrame(
+        {
+            PRIMARY_KEY: np.array([100_001, 100_002, 100_003, 100_004], dtype=np.int32),
+            "BUR_AMT_CREDIT_SUM_MEAN": np.array([1000.0, 2500.0, np.nan, 4000.0], dtype=np.float32),
+            "BUR_CNT_LOANS": np.array([2, 5, 1, 3], dtype=np.int16),
+        }
+    )
+
+
+def _make_rol3() -> pd.DataFrame:
+    # Solo 3 clientes tienen historial interno
+    return pd.DataFrame(
+        {
+            PRIMARY_KEY: np.array([100_001, 100_003, 100_005], dtype=np.int32),
+            "INS_DPD_MAX": np.array([0.0, 5.0, 1.0], dtype=np.float32),
+            "POS_MONTHS_COUNT": np.array([12, 24, 6], dtype=np.int16),
+            "CC_UTILIZATION_MEAN": np.array([0.2, 0.85, np.nan], dtype=np.float32),
+        }
+    )
+
+
+def test_merge_role_dataframes_preserves_rows_and_downcasts_float32(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(contracts, "EXPECTED_TRAIN_ROWS", 5)
+
+    master = merge_role_dataframes(_make_rol1(), _make_rol2(), _make_rol3())
+
+    assert len(master) == 5
+    assert master[PRIMARY_KEY].is_unique
+    assert master[PRIMARY_KEY].dtype == np.int32
+    # Las columnas enteras con NaN tras LEFT JOIN deben bajar de float64 -> float32
+    assert master["BUR_CNT_LOANS"].dtype == np.float32
+    assert master["POS_MONTHS_COUNT"].dtype == np.float32
+    assert master.select_dtypes(include=["float64"]).empty
+    # Cliente 100_005 sin match en rol2 debe tener NaN en columnas de buró
+    row_missing = master.loc[master[PRIMARY_KEY] == 100_005].iloc[0]
+    assert pd.isna(row_missing["BUR_CNT_LOANS"])
+
+
+def test_merge_rejects_column_collisions() -> None:
+    df2 = _make_rol2()
+    df3 = _make_rol3()
+    df3["BUR_CNT_LOANS"] = np.array([1, 2, 3], dtype=np.int16)
+
+    errors = check_column_collisions({"rol2": df2, "rol3": df3})
+    assert any("Colisión" in e and "BUR_CNT_LOANS" in e for e in errors)
+
+
+def test_merge_aborts_on_contract_violation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(contracts, "EXPECTED_TRAIN_ROWS", 5)
+    df2_bad = _make_rol2()
+    df2_bad[TARGET_COL] = np.int8(0)  # Prohibido en rol2
+
+    with pytest.raises(ValueError, match="Se aborta el ensamblaje"):
+        merge_role_dataframes(_make_rol1(), df2_bad, _make_rol3())
+
+
+def test_build_master_table_end_to_end_parquet(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(contracts, "EXPECTED_TRAIN_ROWS", 5)
+
+    p1 = tmp_path / "features_rol1.parquet"
+    p2 = tmp_path / "features_rol2.parquet"
+    p3 = tmp_path / "features_rol3.parquet"
+    out = tmp_path / "master_table.parquet"
+
+    _make_rol1().to_parquet(p1, index=False, compression="zstd")
+    _make_rol2().to_parquet(p2, index=False, compression="zstd")
+    _make_rol3().to_parquet(p3, index=False, compression="zstd")
+
+    master = build_master_table(p1, p2, p3, out)
+
+    assert out.exists()
+    reloaded = pd.read_parquet(out)
+    assert reloaded.shape == master.shape == (5, 10)
+    assert reloaded.select_dtypes(include=["float64"]).empty
+
+
+def test_build_master_table_raises_when_files_missing(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="Faltan ficheros de entrada"):
+        build_master_table(
+            rol1_path=tmp_path / "missing1.parquet",
+            rol2_path=tmp_path / "missing2.parquet",
+            rol3_path=tmp_path / "missing3.parquet",
+            output_path=tmp_path / "master.parquet",
+        )
