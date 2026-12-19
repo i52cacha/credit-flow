@@ -9,7 +9,7 @@ Sistema end-to-end de evaluación de riesgo crediticio construido sobre el datas
 ```text
 credit-flow/
 ├── .github/workflows/
-│   └── ci.yml                               # CI en GitHub Actions (pytest en Python 3.12)
+│   └── ci.yml                               # CI en GitHub Actions (pytest en Python 3.14)
 ├── app/
 │   └── streamlit_app.py                     # App interactiva (Scoring, SHAP, DiCE, Fairness)
 ├── data/                                    # Ignorado en Git (salvo .gitkeep y demo/)
@@ -45,7 +45,7 @@ credit-flow/
 
 ### 1. Clonar el repositorio y crear el entorno
 
-Requisitos: **Python 3.12** (recomendado mediante `venv` o `conda create -n entorno_creditflow python=3.12`).
+Requisitos: **Python 3.14** (recomendado mediante `venv` o `conda create -n entorno_creditflow python=3.14`).
 
 ```bash
 git clone https://github.com/i52cacha/credit-flow.git
