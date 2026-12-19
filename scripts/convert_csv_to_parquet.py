@@ -4,16 +4,20 @@ Si existen CSV en data/raw/, los usa directamente. Si data/raw/ está vacía,
 descarga los ficheros automáticamente mediante kagglehub.
 """
 
+from __future__ import annotations
+
+import gc
+import time
 from pathlib import Path
+
 import polars as pl
 
 RAW_DIR = Path("data/raw")
 OUT_DIR = Path("data/interim")
-OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 SKIP_FILES = {
     "HomeCredit_columns_description.csv",
-    "sample_submission.csv"
+    "sample_submission.csv",
 }
 
 
@@ -30,26 +34,81 @@ def resolve_source_dir() -> Path:
     return Path(kagglehub.competition_download("home-credit-default-risk"))
 
 
-def main() -> None:
-    source_dir = resolve_source_dir()
-    for csv_path in sorted(source_dir.glob("*.csv")):
+def optimize_schema(schema: pl.Schema) -> dict[str, pl.DataType]:
+    """Reduce Int64 -> Int32 y Float64 -> Float32 para ahorrar RAM."""
+    overrides: dict[str, pl.DataType] = {}
+    for col_name, dtype in schema.items():
+        if dtype == pl.Int64:
+            overrides[col_name] = pl.Int32
+        elif dtype == pl.Float64:
+            overrides[col_name] = pl.Float32
+    return overrides
+
+
+def convert_all_csvs(source_dir: Path, out_dir: Path) -> None:
+    """Convierte todos los CSV válidos de source_dir a Parquet (zstd) en streaming."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    csv_files = sorted(source_dir.glob("*.csv"))
+
+    if not csv_files:
+        print(f"No se encontraron archivos CSV en: {source_dir}")
+        return
+
+    print(f"Se encontraron {len(csv_files)} archivos CSV. Iniciando conversión...\n")
+
+    for csv_path in csv_files:
         if csv_path.name in SKIP_FILES:
-            print(f"Omitiendo: {csv_path.name}")
+            print(f"Omitiendo: {csv_path.name}\n")
             continue
 
-        out_path = OUT_DIR / f"{csv_path.stem}.parquet"
-        print(f"Convirtiendo {csv_path.name} -> {out_path.name} ...")
-        pl.scan_csv(
+        out_path = out_dir / f"{csv_path.stem}.parquet"
+        start_time = time.perf_counter()
+        csv_size_mb = csv_path.stat().st_size / (1024 * 1024)
+
+        print(f"Procesando: {csv_path.name} ({csv_size_mb:.1f} MB)...")
+
+        # 1. Inferir esquema completo sin cargar datos en RAM
+        raw_schema = pl.scan_csv(
             csv_path,
             encoding="utf8-lossy",
             infer_schema_length=None,
-        ).sink_parquet(
-            out_path,
-            compression="zstd",
-            compression_level=3,
+        ).collect_schema()
+        schema_overrides = optimize_schema(raw_schema)
+
+        # 2. Reutilizar el esquema inferido, aplicar downcast y escribir en streaming
+        (
+            pl.scan_csv(
+                csv_path,
+                encoding="utf8-lossy",
+                schema=raw_schema,
+            )
+            .cast(schema_overrides)
+            .sink_parquet(
+                out_path,
+                compression="zstd",
+                compression_level=3,
+                maintain_order=True,
+                row_group_size=500_000,
+                statistics=True,
+            )
         )
-        size_mb = out_path.stat().st_size / (1024 * 1024)
-        print(f"  OK ({size_mb:.1f} MB)")
+
+        # 3. Liberar memoria explícitamente antes del siguiente archivo
+        gc.collect()
+
+        elapsed = time.perf_counter() - start_time
+        pq_size_mb = out_path.stat().st_size / (1024 * 1024)
+        ratio = (1 - (pq_size_mb / csv_size_mb)) * 100 if csv_size_mb > 0 else 0.0
+
+        print(
+            f"  -> Completado en {elapsed:.1f}s | "
+            f"Parquet: {pq_size_mb:.1f} MB (Ahorro: {ratio:.1f}%)\n"
+        )
+
+
+def main() -> None:
+    source_dir = resolve_source_dir()
+    convert_all_csvs(source_dir, OUT_DIR)
 
 
 if __name__ == "__main__":

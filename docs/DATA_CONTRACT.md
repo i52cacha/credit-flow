@@ -8,7 +8,7 @@ Este documento define las reglas obligatorias que deben cumplir las tablas inter
 
 ## 1. Mapa de entradas y entregas por rol
 
-Todos los scripts deben leer las tablas base desde `data/interim/*.parquet` (nunca modificar `data/raw/`) y escribir su salida en `data/processed/`.
+Todos los scripts deben leer las tablas base desde `data/interim/*.parquet` (nunca desde `data/raw/`) y escribir su salida en `data/processed/`.
 
 | Rol | Tablas de entrada (`data/interim/`) | Fichero de salida (`data/processed/`) | Prefijos permitidos | ¿Incluye `TARGET`? | Filas esperadas |
 | :--- | :--- | :--- | :--- | :---: | :--- |

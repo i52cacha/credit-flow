@@ -1,6 +1,9 @@
 # CreditFlow — Credit Risk Scoring, Explicabilidad y Auditoría EU AI Act
 
-Sistema end-to-end de evaluación de riesgo crediticio construido sobre el dataset **Home Credit Default Risk** (>61 millones de registros distribuidos en 7 tablas relacionales). El proyecto combina ingeniería de características modular sin fuga de datos, modelado con Gradient Boosting, calibración de probabilidades, optimización de umbral por costes asimétricos (€), explicabilidad local/contrafactual (**SHAP + DiCE**), auditoría de equidad (**EU AI Act**) e interfaz interactiva en **Streamlit**.
+![CI](https://github.com/i52cacha/credit-flow/actions/workflows/ci.yml/badge.svg)
+![Python](https://img.shields.io/badge/Python-3.14-blue)
+
+Sistema end-to-end de evaluación de riesgo crediticio construido sobre el dataset **Home Credit Default Risk** (>61 millones de registros distribuidos en 7 tablas relacionales). El proyecto combina ingeniería de características (`feature engineering`) modular sin fuga de datos (`data leakage`), modelado con Gradient Boosting, calibración de probabilidades, optimización de umbral por costes asimétricos (€), explicabilidad local/contrafactual (**SHAP + DiCE**), auditoría de equidad (**EU AI Act**) y despliegue de app interactiva en **Streamlit**.
 
 ---
 
@@ -9,30 +12,30 @@ Sistema end-to-end de evaluación de riesgo crediticio construido sobre el datas
 ```text
 credit-flow/
 ├── .github/workflows/
-│   └── ci.yml                               # CI en GitHub Actions (pytest en Python 3.14)
+│   └── ci.yml                            # CI en GitHub Actions (pytest en Python 3.14)
 ├── app/
-│   └── streamlit_app.py                     # App interactiva (Scoring, SHAP, DiCE, Fairness)
-├── data/                                    # Ignorado en Git (salvo .gitkeep y demo/)
-│   ├── demo/                                # Mini-muestra anonimizada para Streamlit Cloud
-│   ├── interim/                             # Tablas originales convertidas a Parquet (zstd)
-│   ├── processed/                           # features_rol1/2/3.parquet y master_table.parquet
-│   └── raw/                                 # CSV originales descargados de Kaggle
-├── docs/                                    # Documentación y metadatos de referencia
-│   ├── DATA_CONTRACT.md                     # Reglas técnicas del esquema de datos
-│   ├── DECISIONS.md                         # Registro de decisiones (T01 y futuras fases)
-│   ├── HomeCredit_columns_description.md    # Diccionario original de variables
-│   └── ROADMAP.md                           # Desglose de tareas, entregables y hitos (8 semanas)
-├── models/                                  # Artefactos locales (.joblib, ignorado en Git)
-├── notebooks/                               # EDA y experimentación por integrante
-├── scripts/                                 # Utilidades CLI puntuales (ingesta y conversión)
-│   └── convert_csv_to_parquet.py            # Conversión única CSV -> Parquet (Polars)
-├── src/                                     # Módulos importables del pipeline
-│   ├── contracts.py                         # Contrato de columnas y validadores de esquema
-│   ├── merge_master.py                      # Ensamblaje del Tablón Maestro (307.511 filas)
-│   └── ...                                  # Modelado, calibración, XAI y fairness
-├── tests/                                   # Suite pytest (contratos, integridad, anti-leakage)
-│   ├── test_contracts.py                    # Validación de contratos por rol
-│   └── test_merge_master.py                 # Validación del ensamblaje y downcast float32
+│   └── streamlit_app.py                  # App interactiva (Scoring, SHAP, DiCE, Fairness)
+├── data/                                 # Ignorado en Git (salvo .gitkeep y demo/)
+│   ├── demo/                             # Mini-muestra anonimizada para Streamlit Cloud
+│   ├── interim/                          # Tablas originales convertidas a Parquet (zstd)
+│   ├── processed/                        # features_rol1/2/3.parquet y master_table.parquet
+│   └── raw/                              # CSV originales descargados de Kaggle
+├── docs/                                 # Documentación y metadatos de referencia
+│   ├── DATA_CONTRACT.md                  # Reglas técnicas del esquema de datos
+│   ├── DECISIONS.md                      # Registro de decisiones (T01 y futuras fases)
+│   ├── HomeCredit_columns_description.md  # Diccionario original de variables
+│   └── ROADMAP.md                        # Desglose de tareas, entregables y hitos (8 semanas)
+├── models/                               # Artefactos locales (.joblib, ignorado en Git)
+├── notebooks/                            # EDA y experimentación por integrante
+├── scripts/                              # Utilidades CLI puntuales (ingesta y conversión)
+│   └── convert_csv_to_parquet.py         # Conversión única CSV -> Parquet (Polars)
+├── src/                                  # Módulos importables del pipeline
+│   ├── contracts.py                      # Contrato de columnas y validadores de esquema
+│   ├── merge_master.py                   # Ensamblaje del Tablón Maestro (307.511 filas)
+│   └── ...                               # Modelado, calibración, XAI y fairness
+├── tests/                                # Suite pytest (contratos, integridad, anti-leakage)
+│   ├── test_contracts.py                 # Validación de contratos por rol
+│   └── test_merge_master.py              # Validación del ensamblaje y downcast float32
 ├── .gitignore
 ├── pytest.ini
 ├── README.md
