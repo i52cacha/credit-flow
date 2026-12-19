@@ -78,7 +78,7 @@ Los archivos de datos **no se suben a GitHub** (están en `.gitignore`). Cada in
 
 2. **Convertir los CSV a Parquet** (una única vez, desde la raíz del repositorio):
   ```bash
-  python scripts/convert_csv_to_parquet.py
+   python scripts/convert_csv_to_parquet.py
   ```
 
 ---
@@ -93,7 +93,7 @@ Cada integrante trabaja en paralelo sobre sus tablas y exporta su entrega en `da
 | :--- | :--- | :--- | :--- | :--- |
 | **Int. 1 — Solicitudes & Negocio** | `application_train`, `previous_application` | `features_rol1.parquet` | `APP_`, `PREV_` | Calibración (Brier) y matriz de costes (€) |
 | **Int. 2 — Buró & Contrafactuales** | `bureau`, `bureau_balance` | `features_rol2.parquet` | `BUR_`, `BUR_BAL_` | Explicabilidad SHAP, DiCE y demo Streamlit |
-| **Int. 3 — Interno & Ética** | `installments`, `POS_CASH`, `credit_card_balance` | `features_rol3.parquet` | `INS_`, `POS_`, `CC_` | Auditoría Fairness (EU AI Act) y visuales |
+| **Int. 3 — Interno & Ética** | `installments_payments`, `POS_CASH_balance`, `credit_card_balance` | `features_rol3.parquet` | `INS_`, `POS_`, `CC_` | Auditoría Fairness (EU AI Act) y visuales |
 | **Int. 4 — Arquitectura & Core ML** | Ensamblaje `rol1 + rol2 + rol3` | `master_table.parquet` | Todos | Baseline, `pytest`, LightGBM/XGBoost y CI/CD |
 
 ### Invariantes obligatorios antes de entregar
@@ -116,10 +116,39 @@ pytest
 
 ### Flujo de ramas recomendado
 
-1. Crea una rama desde `main` para tu tarea: `git checkout -b feat/rol2-bureau-features`.
-2. Comprueba que `pytest` pasa en verde antes de hacer `push`.
-3. Abre un **Pull Request** hacia `main` para revisión y *merge*.
-4. Nunca subas archivos `.csv`, `.zip`, `.parquet` ni modelos grandes a Git.
+1. **Parte siempre de `main` actualizado:**
+   ```bash
+   git checkout main
+   git pull origin main
+   ```
+
+2. **Crea una rama propia para tu tarea** (en minúsculas, con guiones y sin tildes ni espacios):
+   ```bash
+   git checkout -b feature/<rol>-<actividad>
+   ```
+   *Ejemplo:* `git checkout -b feature/rol2-eda-analisis-nulos`
+
+3. **Comprueba que los tests pasan antes de subir nada:**
+   ```bash
+   pytest
+   ```
+
+4. **Guarda y sube tus cambios:**
+   ```bash
+   git add .
+   git commit -m "feat: descripción breve del cambio"
+   git push -u origin feature/<rol>-<actividad>
+   ```
+
+5. **Abre un Pull Request** hacia `main` para revisión y *merge*. Una vez fusionado, borra la rama en GitHub y vuelve a empezar desde el paso 1 para la siguiente tarea.
+
+> **Importante:** Nunca subas archivos `.csv`, `.zip`, `.parquet` ni modelos grandes a Git (el `.gitignore` debería bloquearlos; no fuerces su subida). Compártelos fuera del repositorio.
+
+### Ensamblar el Tablón Maestro
+
+```bash
+python -m src.merge_master
+```
 
 ### Lanzar la aplicación Streamlit
 
