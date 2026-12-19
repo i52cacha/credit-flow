@@ -13,14 +13,15 @@ credit-flow/
 ├── app/
 │   └── streamlit_app.py                     # App interactiva (Scoring, SHAP, DiCE, Fairness)
 ├── data/                                    # Ignorado en Git (salvo .gitkeep y demo/)
-│   ├── raw/                                 # CSV originales descargados de Kaggle
+│   ├── demo/                                # Mini-muestra anonimizada para Streamlit Cloud
 │   ├── interim/                             # Tablas originales convertidas a Parquet (zstd)
 │   ├── processed/                           # features_rol1/2/3.parquet y master_table.parquet
-│   └── demo/                                # Mini-muestra anonimizada para Streamlit Cloud
+│   └── raw/                                 # CSV originales descargados de Kaggle
 ├── docs/                                    # Documentación y metadatos de referencia
 │   ├── DATA_CONTRACT.md                     # Reglas técnicas del esquema de datos
 │   ├── DECISIONS.md                         # Registro de decisiones (T01 y futuras fases)
-│   └── HomeCredit_columns_description.md    # Diccionario original de variables
+│   ├── HomeCredit_columns_description.md    # Diccionario original de variables
+│   └── ROADMAP.md                           # Desglose de tareas, entregables y hitos (8 semanas)
 ├── models/                                  # Artefactos locales (.joblib, ignorado en Git)
 ├── notebooks/                               # EDA y experimentación por integrante
 ├── scripts/                                 # Utilidades CLI puntuales (ingesta y conversión)
@@ -34,8 +35,8 @@ credit-flow/
 │   └── test_merge_master.py                 # Validación del ensamblaje y downcast float32
 ├── .gitignore
 ├── pytest.ini
-├── requirements.txt
-└── README.md
+├── README.md
+└── requirements.txt
 ```
 
 ---
@@ -77,9 +78,9 @@ Los archivos de datos **no se suben a GitHub** (están en `.gitignore`). Cada in
    * **Opción B (desde Drive del equipo):** Descárgalos desde [la carpeta compartida](https://drive.google.com/drive/folders/190-qNoYHs_QwKGxDIRTfCYLtZM6sLzXm).
 
 2. **Convertir los CSV a Parquet** (una única vez, desde la raíz del repositorio):
-  ```bash
+   ```bash
    python scripts/convert_csv_to_parquet.py
-  ```
+   ```
 
 ---
 
@@ -165,3 +166,5 @@ streamlit run app/streamlit_app.py
 * **Semanas 4–5 (Fase 2 + Checkpoint Tutor):** Calibración de probabilidades, matriz de costes en €, SHAP + contrafactuales DiCE y auditoría Fairness (EU AI Act).
 * **Semana 6 (Code Freeze):** Integración final en Streamlit Cloud, CI/CD al 100 % y cierre de repositorio `v1.0`.
 * **Semanas 7–8:** Deck ejecutivo, ensayos cronometrados (6 min) y defensa final.
+
+Consulta el desglose completo de tareas por rol y entregables en [`docs/ROADMAP.md`](docs/ROADMAP.md) (el seguimiento vivo de estado semanal se mantiene en [CreditFlow_Flujo_Trabajo_8_Semanas.xlsx](https://docs.google.com/spreadsheets/d/1uHV2gd5vwQvPowa8gwSGxlXW-KH78DJS/edit?usp=drive_link&ouid=111029263677803246829&rtpof=true&sd=true)).
