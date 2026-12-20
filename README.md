@@ -12,30 +12,38 @@ Sistema end-to-end de evaluación de riesgo crediticio construido sobre el datas
 ```text
 credit-flow/
 ├── .github/workflows/
-│   └── ci.yml                            # CI en GitHub Actions (pytest en Python 3.14)
+│   └── ci.yml                          # CI en GitHub Actions (pytest en Python 3.14)
 ├── app/
-│   └── streamlit_app.py                  # App interactiva (Scoring, SHAP, DiCE, Fairness)
-├── data/                                 # Ignorado en Git (salvo .gitkeep y demo/)
-│   ├── demo/                             # Mini-muestra anonimizada para Streamlit Cloud
-│   ├── interim/                          # Tablas originales convertidas a Parquet (zstd)
-│   ├── processed/                        # features_rol1/2/3.parquet y master_table.parquet
-│   └── raw/                              # CSV originales descargados de Kaggle
-├── docs/                                 # Documentación y metadatos de referencia
-│   ├── DATA_CONTRACT.md                  # Reglas técnicas del esquema de datos
-│   ├── DECISIONS.md                      # Registro de decisiones (T01 y futuras fases)
+│   └── streamlit_app.py                # App interactiva (Scoring, SHAP, DiCE, Fairness)
+├── data/                               # Ignorado en Git (salvo .gitkeep y demo/)
+│   ├── demo/                           # Mini-muestra anonimizada para Streamlit Cloud
+│   ├── interim/                        # Tablas originales convertidas a Parquet (zstd)
+│   ├── processed/                      # features_rol1/2/3.parquet y master_table.parquet
+│   └── raw/                            # CSV originales descargados de Kaggle
+├── docs/                               # Documentación y metadatos de referencia
+│   ├── DATA_CONTRACT.md                # Reglas técnicas del esquema de datos
+│   ├── DECISIONS.md                    # Registro de decisiones (T01 y futuras fases)
 │   ├── HomeCredit_columns_description.md  # Diccionario original de variables
-│   └── ROADMAP.md                        # Desglose de tareas, entregables y hitos (8 semanas)
-├── models/                               # Artefactos locales (.joblib, ignorado en Git)
-├── notebooks/                            # EDA y experimentación por integrante
-├── scripts/                              # Utilidades CLI puntuales (ingesta y conversión)
-│   └── convert_csv_to_parquet.py         # Conversión única CSV -> Parquet (Polars)
-├── src/                                  # Módulos importables del pipeline
-│   ├── contracts.py                      # Contrato de columnas y validadores de esquema
-│   ├── merge_master.py                   # Ensamblaje del Tablón Maestro (307.511 filas)
-│   └── ...                               # Modelado, calibración, XAI y fairness
-├── tests/                                # Suite pytest (contratos, integridad, anti-leakage)
-│   ├── test_contracts.py                 # Validación de contratos por rol
-│   └── test_merge_master.py              # Validación del ensamblaje y downcast float32
+│   └── ROADMAP.md                      # Desglose de tareas, entregables y hitos (8 semanas)
+├── models/                             # Artefactos locales (.joblib, ignorado en Git)
+├── notebooks/                                  # Plantillas por rol (Fase 1: 01–04 | Fase 2: 05–08)
+│   ├── 01_rol1_solicitudes_y_macro.ipynb       # Rol 1 — Limpieza, prev_app y macro (T03)
+│   ├── 02_rol2_buro_externo.ipynb              # Rol 2 — Agregaciones bureau/balance (T04)
+│   ├── 03_rol3_pagos_y_tarjetas.ipynb          # Rol 3 — Cuotas, POS y tarjetas (T05)
+│   ├── 04_rol4_modelado_core.ipynb             # Rol 4 — Splits, Baseline y V1 (T02, T07, T08)
+│   ├── 05_rol1_calibracion_y_costes.ipynb.     # Rol 1 — Calibración y matriz en € (T09, T12)
+│   ├── 06_rol2_shap_y_dice.ipynb               # Rol 2 — SHAP y contrafactuales DiCE (T13)
+│   ├── 07_rol3_auditoria_fairness.ipynb        # Rol 3 — Auditoría Fairness EU AI Act (T14)
+│   └── 08_rol4_tuning_y_evaluacion_final.ipynb # Rol 4 — Tuning, hold-out y demo (T11, T15)
+├── scripts/                            # Utilidades CLI puntuales (ingesta y conversión)
+│   └── convert_csv_to_parquet.py       # Conversión única CSV -> Parquet (Polars)
+├── src/                                # Módulos importables del pipeline
+│   ├── contracts.py                    # Contrato de columnas y validadores de esquema
+│   ├── merge_master.py                 # Ensamblaje del Tablón Maestro (307.511 filas)
+│   └── ...                             # Modelado, calibración, XAI y fairness
+├── tests/                              # Suite pytest (contratos, integridad, anti-leakage)
+│   ├── test_contracts.py               # Validación de contratos por rol
+│   └── test_merge_master.py            # Validación del ensamblaje y downcast float32
 ├── .gitignore
 ├── pytest.ini
 ├── README.md
@@ -146,7 +154,7 @@ pytest
 
 5. **Abre un Pull Request** hacia `main` para revisión y *merge*. Una vez fusionado, borra la rama en GitHub y vuelve a empezar desde el paso 1 para la siguiente tarea.
 
-> **Importante:** Nunca subas archivos `.csv`, `.zip`, `.parquet` ni modelos grandes a Git (el `.gitignore` debería bloquearlos; no fuerces su subida). Compártelos fuera del repositorio.
+> **Importante:** Nunca subas archivos `.csv`, `.zip`, `.parquet` ni modelos grandes a Git (el `.gitignore` debería bloquearlos; no fuerces su subida). Antes de hacer *commit* sobre un notebook en `notebooks/`, limpia las salidas pesadas (*Clear All Outputs*) si contiene tablas largas o gráficos embebidos para mantener limpios los *diffs* en las Pull Requests.
 
 ### Ensamblar el Tablón Maestro
 
