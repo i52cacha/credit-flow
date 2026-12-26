@@ -31,7 +31,7 @@ credit-flow/
 │   ├── 02_rol2_buro_externo.ipynb              # Rol 2 — Agregaciones bureau/balance (T04)
 │   ├── 03_rol3_pagos_y_tarjetas.ipynb          # Rol 3 — Cuotas, POS y tarjetas (T05)
 │   ├── 04_rol4_modelado_core.ipynb             # Rol 4 — Splits, Baseline y V1 (T02, T07, T08)
-│   ├── 05_rol1_calibracion_y_costes.ipynb.     # Rol 1 — Calibración y matriz en € (T09, T12)
+│   ├── 05_rol1_calibracion_y_costes.ipynb      # Rol 1 — Calibración y matriz en € (T09, T12)
 │   ├── 06_rol2_shap_y_dice.ipynb               # Rol 2 — SHAP y contrafactuales DiCE (T13)
 │   ├── 07_rol3_auditoria_fairness.ipynb        # Rol 3 — Auditoría Fairness EU AI Act (T14)
 │   └── 08_rol4_tuning_y_evaluacion_final.ipynb # Rol 4 — Tuning, hold-out y demo (T11, T15)
@@ -42,8 +42,10 @@ credit-flow/
 │   ├── merge_master.py                 # Ensamblaje del Tablón Maestro (307.511 filas)
 │   └── ...                             # Modelado, calibración, XAI y fairness
 ├── tests/                              # Suite pytest (contratos, integridad, anti-leakage)
+│   ├── test_baseline.py                # Tests anti-leakage de hold-out y atributos protegidos
 │   ├── test_contracts.py               # Validación de contratos por rol
-│   └── test_merge_master.py            # Validación del ensamblaje y downcast float32
+│   ├── test_merge_master.py            # Validación del ensamblaje y downcast float32
+│   └── test_splits.py                  # Validación de determinismo y estratificación (ADR-001)
 ├── .gitignore
 ├── pytest.ini
 ├── README.md
@@ -156,10 +158,28 @@ pytest
 
 > **Importante:** Nunca subas archivos `.csv`, `.zip`, `.parquet` ni modelos grandes a Git (el `.gitignore` debería bloquearlos; no fuerces su subida). Antes de hacer *commit* sobre un notebook en `notebooks/`, limpia las salidas pesadas (*Clear All Outputs*) si contiene tablas largas o gráficos embebidos para mantener limpios los *diffs* en las Pull Requests.
 
-### Ensamblar el Tablón Maestro
+### Generar particiones fijas (ADR-001)
+
+```bash
+python -m src.splits
+```
+
+### Ejecutar el modelo Baseline (T02 / ADR-003)
+
+```bash
+python -m src.baseline --model all --variant both
+```
+
+### Ensamblar el Tablón Maestro (T07)
 
 ```bash
 python -m src.merge_master
+```
+
+### Lanzar la aplicación Streamlit
+
+```bash
+streamlit run app/streamlit_app.py
 ```
 
 ### Lanzar la aplicación Streamlit
