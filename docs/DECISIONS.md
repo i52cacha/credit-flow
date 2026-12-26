@@ -16,8 +16,8 @@ Este documento recoge las decisiones técnicas y metodológicas clave acordadas 
 * **Contexto:** En el dataset de Kaggle, `application_test.csv` (48.744 filas) no incluye la columna `TARGET`, por lo que no permite evaluar métricas supervisadas, calibración de probabilidades (*Brier Score*), matriz de costes asimétricos (€) ni auditoría de *Fairness*.
 * **Propuesta recomendada:**
   1. Trabajar exclusivamente sobre los **307.511 registros etiquetados** de `application_train.csv`.
-  2. Congelar desde el día 1 un **Hold-out Test estratificado del 20 %** (~61.502 filas), intocable hasta la evaluación final del modelo.
-  3. Aplicar **`StratifiedKFold(n_splits=5)`** sobre el **80 % restante** (~246.009 filas) para selección de variables, ajuste de hiperparámetros, calibración y optimización de umbral.
+  2. Congelar desde el día 1 un **Hold-out Test estratificado del 20 %** (~61.503 filas), intocable hasta la evaluación final del modelo.
+  3. Aplicar **`StratifiedKFold(n_splits=5)`** sobre el **80 % restante** (~246.008 filas) para selección de variables, ajuste de hiperparámetros, calibración y optimización de umbral.
   4. Materializar la partición mediante un script determinista (`random_state=42`) que genere un índice fijo en `data/processed/splits.parquet` (`SK_ID_CURR`, `split`, `fold`) para que todo el equipo evalúe exactamente sobre las mismas particiones.
 * **Opciones a confirmar:**
   - [ ] **Opción A:** Aprobar 80/20 estratificado + `StratifiedKFold(5)` con índice fijo en `data/processed/splits.parquet` (`random_state=42`).

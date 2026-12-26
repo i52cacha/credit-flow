@@ -8,8 +8,10 @@ import numpy as np
 import polars as pl
 import pytest
 
-from src.contracts import PRIMARY_KEY, TARGET_COL
+from src.contracts import EXPECTED_TRAIN_ROWS, PRIMARY_KEY, TARGET_COL
 from src.splits import (
+    DEFAULT_SPLITS_PATH,
+    DEFAULT_TRAIN_PATH,
     TEST_FOLD_VALUE,
     build_splits_file,
     create_splits_dataframe,
@@ -84,7 +86,10 @@ def test_validate_splits_detects_corrupted_test_fold_and_duplicates() -> None:
 
     # Corromper un fold de test (0 en lugar de -1) y duplicar una fila
     corrupted = splits_df.with_columns(
-        pl.when(pl.col("split") == "test").then(pl.lit(0, dtype=pl.Int8)).otherwise(pl.col("fold")).alias("fold")
+        pl.when(pl.col("split") == "test")
+        .then(pl.lit(0, dtype=pl.Int8))
+        .otherwise(pl.col("fold"))
+        .alias("fold")
     )
     corrupted = pl.concat([corrupted, corrupted.head(1)])
 
@@ -103,12 +108,32 @@ def test_build_splits_file_end_to_end_parquet(tmp_path: Path) -> None:
         train_path=train_path,
         output_path=out_path,
         expected_rows=500,
+        max_rate_diff=0.02,
     )
 
     assert out_path.exists()
     reloaded = pl.read_parquet(out_path)
     assert reloaded.equals(splits_df)
     assert validate_splits_dataframe(reloaded, target_df=df, expected_rows=500) == []
+
+
+def test_build_splits_file_handles_int64_primary_key(tmp_path: Path) -> None:
+    """Reproduce el esquema real de application_train.parquet (SK_ID_CURR en Int64)."""
+    df_int64 = _make_synthetic_target_df(500).with_columns(
+        pl.col(PRIMARY_KEY).cast(pl.Int64)
+    )
+    train_path = tmp_path / "application_train.parquet"
+    out_path = tmp_path / "splits.parquet"
+    df_int64.write_parquet(train_path, compression="zstd")
+
+    splits_df = build_splits_file(
+        train_path=train_path,
+        output_path=out_path,
+        expected_rows=500,
+        max_rate_diff=0.02,
+    )
+    assert splits_df.schema[PRIMARY_KEY] == pl.Int32
+    assert validate_splits_dataframe(splits_df, target_df=df_int64, expected_rows=500) == []
 
 
 def test_build_splits_file_raises_when_input_missing(tmp_path: Path) -> None:
@@ -118,3 +143,23 @@ def test_build_splits_file_raises_when_input_missing(tmp_path: Path) -> None:
             output_path=tmp_path / "splits.parquet",
             expected_rows=10,
         )
+
+
+@pytest.mark.skipif(
+    not DEFAULT_SPLITS_PATH.exists(),
+    reason="data/processed/splits.parquet aún no generado en local",
+)
+def test_real_splits_parquet_matches_adr001() -> None:
+    splits_df = pl.read_parquet(DEFAULT_SPLITS_PATH)
+    target_df = (
+        pl.read_parquet(DEFAULT_TRAIN_PATH, columns=[PRIMARY_KEY, TARGET_COL])
+        if DEFAULT_TRAIN_PATH.exists()
+        else None
+    )
+    errors = validate_splits_dataframe(
+        splits_df,
+        target_df=target_df,
+        expected_rows=EXPECTED_TRAIN_ROWS,
+        max_rate_diff=0.005,
+    )
+    assert errors == []

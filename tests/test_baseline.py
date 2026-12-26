@@ -11,7 +11,7 @@ import pytest
 
 from src.baseline import (
     PROTECTED_COLS,
-    _prepare_feature_matrix,
+    prepare_feature_matrix,
     run_baseline_experiments,
     train_baseline_cv,
 )
@@ -29,6 +29,7 @@ def _make_synthetic_dataset(n_rows: int = 400) -> tuple[pl.DataFrame, pl.DataFra
     days_birth = rng.integers(-23_000, -7_500, size=n_rows, dtype=np.int32)
     gender = rng.choice(["F", "M"], size=n_rows, p=[0.65, 0.35])
     contract = rng.choice(["Cash loans", "Revolving loans", None], size=n_rows, p=[0.85, 0.10, 0.05])
+    macro_sector = rng.choice(["Finanzas", "Industria", "Otros"], size=n_rows, p=[0.3, 0.4, 0.3])
     has_car = rng.choice([True, False], size=n_rows)
 
     # Señal sintética realista (calcular ANTES de inyectar NaN/±inf en las features)
@@ -51,6 +52,7 @@ def _make_synthetic_dataset(n_rows: int = 400) -> tuple[pl.DataFrame, pl.DataFra
             "DAYS_BIRTH": pl.Series(days_birth, dtype=pl.Int32),
             "CODE_GENDER": pl.Series(gender.tolist(), dtype=pl.String),
             "NAME_CONTRACT_TYPE": pl.Series(contract.tolist(), dtype=pl.String),
+            "APP_MACRO_SECTOR": pl.Series(macro_sector.tolist(), dtype=pl.Categorical),
             "FLAG_OWN_CAR_BOOL": pl.Series(has_car, dtype=pl.Boolean),
         }
     )
@@ -62,10 +64,10 @@ def test_prepare_feature_matrix_excludes_protected_and_sanitizes_values() -> Non
     df_train, df_splits = _make_synthetic_dataset(100)
     joined = df_train.join(df_splits, on=PRIMARY_KEY, how="inner")
 
-    X_with, num_with, cat_with, dropped_with = _prepare_feature_matrix(
+    X_with, num_with, cat_with, dropped_with = prepare_feature_matrix(
         joined, exclude_protected=False
     )
-    X_without, num_without, cat_without, dropped_without = _prepare_feature_matrix(
+    X_without, num_without, cat_without, dropped_without = prepare_feature_matrix(
         joined, exclude_protected=True
     )
 
@@ -82,12 +84,13 @@ def test_prepare_feature_matrix_excludes_protected_and_sanitizes_values() -> Non
         assert col not in X_without.columns
     assert X_without.shape[1] == X_with.shape[1] - len(PROTECTED_COLS)
 
-    # ±inf -> NaN, booleanos -> numéricos, nulos categóricos -> "__MISSING__"
+    # ±inf -> NaN, booleanos -> numéricos, String/Categorical nulos -> "__MISSING__"
     for col in num_with:
         vals = X_with[col].to_numpy(dtype=np.float64)
         assert not np.isinf(vals).any()
     assert "FLAG_OWN_CAR_BOOL" in num_with
     assert "CODE_GENDER" in cat_with
+    assert "APP_MACRO_SECTOR" in cat_with
     assert "CODE_GENDER" not in cat_without
     assert not X_with["NAME_CONTRACT_TYPE"].isna().any()
 
@@ -98,7 +101,7 @@ def test_train_baseline_cv_never_leaks_holdout_test_rows(model_type: str) -> Non
     df_train, df_splits = _make_synthetic_dataset(400)
 
     oof_clean, metrics_clean = train_baseline_cv(
-        df_train, df_splits, model_type=model_type, exclude_protected=False
+        df_train, df_splits, model_type=model_type, exclude_protected=False, n_jobs=1
     )
 
     test_ids = set(df_splits.filter(pl.col("split") == "test")[PRIMARY_KEY].to_list())
@@ -119,7 +122,7 @@ def test_train_baseline_cv_never_leaks_holdout_test_rows(model_type: str) -> Non
     )
 
     oof_corrupted, metrics_corrupted = train_baseline_cv(
-        df_corrupted, df_splits, model_type=model_type, exclude_protected=False
+        df_corrupted, df_splits, model_type=model_type, exclude_protected=False, n_jobs=1
     )
 
     assert oof_clean.equals(oof_corrupted)
@@ -139,6 +142,7 @@ def test_train_baseline_cv_schema_probabilities_and_metrics(
         df_splits,
         model_type=model_type,
         exclude_protected=exclude_protected,
+        n_jobs=1,
     )
 
     expected_n_train = df_splits.filter(pl.col("split") == "train").height
@@ -171,6 +175,22 @@ def test_train_baseline_cv_schema_probabilities_and_metrics(
 
 
 @pytest.mark.parametrize("model_type", ["logreg", "lgbm"])
+def test_train_baseline_cv_handles_int64_primary_key(model_type: str) -> None:
+    """Reproduce el esquema real de application_train.parquet (SK_ID_CURR en Int64)."""
+    df_train, df_splits = _make_synthetic_dataset(300)
+    df_train_int64 = df_train.with_columns(pl.col(PRIMARY_KEY).cast(pl.Int64))
+
+    oof_df, metrics = train_baseline_cv(
+        df_train_int64,
+        df_splits,
+        model_type=model_type,
+        n_jobs=1,
+    )
+    assert oof_df.schema[PRIMARY_KEY] == pl.Int32
+    assert metrics["oof_roc_auc"] > 0.65
+
+
+@pytest.mark.parametrize("model_type", ["logreg", "lgbm"])
 def test_train_baseline_cv_handles_unseen_category_in_validation_fold(model_type: str) -> None:
     """Una categoría presente en una sola fila (solo validación de 1 fold) no debe romper el pipeline."""
     df_train, df_splits = _make_synthetic_dataset(400)
@@ -183,7 +203,7 @@ def test_train_baseline_cv_handles_unseen_category_in_validation_fold(model_type
         .alias("NAME_CONTRACT_TYPE")
     )
 
-    oof_df, metrics = train_baseline_cv(df_rare, df_splits, model_type=model_type)
+    oof_df, metrics = train_baseline_cv(df_rare, df_splits, model_type=model_type, n_jobs=1)
     assert oof_df["y_pred_proba"].null_count() == 0
     assert metrics["oof_roc_auc"] > 0.65
 
@@ -205,6 +225,7 @@ def test_run_baseline_experiments_end_to_end(tmp_path: Path) -> None:
         variants=(False, True),
         oof_dir=oof_dir,
         metrics_path=metrics_path,
+        n_jobs=1,
     )
 
     assert len(results) == 4
