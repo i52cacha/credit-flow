@@ -38,16 +38,12 @@ DEFAULT_OOF_DIR = Path("data/processed")
 DEFAULT_RANDOM_STATE = 42
 
 ModelType = Literal["logreg", "lgbm"]
+PreprocessorType = Literal["logreg", "tree"]
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-    datefmt="%H:%M:%S",
-)
 logger = logging.getLogger(__name__)
 
 
-def _prepare_feature_matrix(
+def prepare_feature_matrix(
     df_polars: pl.DataFrame,
     exclude_protected: bool,
     protected_cols: tuple[str, ...] = PROTECTED_COLS,
@@ -68,9 +64,9 @@ def _prepare_feature_matrix(
     df_x = df_polars.select(feature_cols)
 
     # Normalización elemento a elemento (cero data leakage):
-    # - ±inf -> null en flotantes
+    # - ±inf -> null en flotantes (columna a columna, válido en Polars 1.x y 2.x)
     # - booleanos -> int8
-    # - nulos en texto -> etiqueta explícita "__MISSING__" (evita problemas de pd.NA en pandas 3)
+    # - nulos en texto/categóricas -> etiqueta explícita "__MISSING__"
     float_cols = [
         c for c, dt in df_x.schema.items() if dt in (pl.Float32, pl.Float64)
     ]
@@ -81,19 +77,17 @@ def _prepare_feature_matrix(
     num_cols = [c for c in feature_cols if c not in cat_cols]
 
     transforms: list[pl.Expr] = []
-    if float_cols:
+    for col in float_cols:
         transforms.append(
-            pl.when(pl.col(float_cols).is_infinite())
+            pl.when(pl.col(col).is_infinite())
             .then(None)
-            .otherwise(pl.col(float_cols))
-            .name.keep()
+            .otherwise(pl.col(col))
+            .alias(col)
         )
-    if bool_cols:
-        transforms.append(pl.col(bool_cols).cast(pl.Int8))
-    if cat_cols:
-        transforms.append(
-            pl.col(cat_cols).cast(pl.String).fill_null("__MISSING__")
-        )
+    for col in bool_cols:
+        transforms.append(pl.col(col).cast(pl.Int8).alias(col))
+    for col in cat_cols:
+        transforms.append(pl.col(col).cast(pl.String).fill_null("__MISSING__").alias(col))
 
     if transforms:
         df_x = df_x.with_columns(transforms)
@@ -105,8 +99,12 @@ def _prepare_feature_matrix(
     return X_pd, num_cols, cat_cols, dropped_protected
 
 
-def _build_preprocessor(
-    model_type: ModelType,
+# Alias de compatibilidad por si algún notebook/test previo importa el nombre privado
+_prepare_feature_matrix = prepare_feature_matrix
+
+
+def build_preprocessor(
+    model_type: ModelType | PreprocessorType,
     num_cols: list[str],
     cat_cols: list[str],
 ) -> ColumnTransformer:
@@ -120,7 +118,13 @@ def _build_preprocessor(
                     "num",
                     Pipeline(
                         steps=[
-                            ("imputer", SimpleImputer(strategy="median")),
+                            (
+                                "imputer",
+                                SimpleImputer(
+                                    strategy="median",
+                                    keep_empty_features=True,
+                                ),
+                            ),
                             ("scaler", StandardScaler()),
                         ]
                     ),
@@ -135,7 +139,7 @@ def _build_preprocessor(
                     cat_cols,
                 )
             )
-    elif model_type == "lgbm":
+    elif model_type in ("lgbm", "tree"):
         if num_cols:
             transformers.append(("num", "passthrough", num_cols))
         if cat_cols:
@@ -145,6 +149,7 @@ def _build_preprocessor(
                     OrdinalEncoder(
                         handle_unknown="use_encoded_value",
                         unknown_value=-1,
+                        encoded_missing_value=-1,
                     ),
                     cat_cols,
                 )
@@ -155,6 +160,27 @@ def _build_preprocessor(
     return ColumnTransformer(transformers=transformers, remainder="drop")
 
 
+_build_preprocessor = build_preprocessor
+
+
+def join_with_splits(df_data: pl.DataFrame, df_splits: pl.DataFrame) -> pl.DataFrame:
+    """Une de forma segura un dataset con splits.parquet normalizando el tipo de SK_ID_CURR."""
+    split_errors = validate_splits_dataframe(df_splits)
+    if split_errors:
+        raise ValueError(
+            "splits.parquet no es válido:\n  - " + "\n  - ".join(split_errors)
+        )
+
+    pk_dtype = df_splits.schema[PRIMARY_KEY]
+    df_norm = df_data.with_columns(pl.col(PRIMARY_KEY).cast(pk_dtype))
+    joined = df_norm.join(df_splits, on=PRIMARY_KEY, how="inner")
+    if joined.height != df_data.height:
+        raise ValueError(
+            f"Desajuste al cruzar dataset ({df_data.height}) con splits ({joined.height})."
+        )
+    return joined
+
+
 def train_baseline_cv(
     df_train: pl.DataFrame,
     df_splits: pl.DataFrame,
@@ -162,26 +188,17 @@ def train_baseline_cv(
     exclude_protected: bool = False,
     protected_cols: tuple[str, ...] = PROTECTED_COLS,
     random_state: int = DEFAULT_RANDOM_STATE,
+    n_jobs: int = -1,
 ) -> tuple[pl.DataFrame, dict]:
     """Entrena el Baseline en CV de 5 folds estrictamente sobre split == 'train'."""
-    split_errors = validate_splits_dataframe(df_splits)
-    if split_errors:
-        raise ValueError(
-            "splits.parquet no es válido:\n  - " + "\n  - ".join(split_errors)
-        )
-
-    joined = df_train.join(df_splits, on=PRIMARY_KEY, how="inner")
-    if joined.height != df_train.height:
-        raise ValueError(
-            f"Desajuste al cruzar train ({df_train.height}) con splits ({joined.height})."
-        )
+    joined = join_with_splits(df_train, df_splits)
 
     # Aislamiento estricto del Hold-out Test (20 %)
     cv_df = joined.filter(pl.col("split") == "train").sort(PRIMARY_KEY)
     if cv_df.height == 0:
         raise ValueError("No hay filas con split == 'train'.")
 
-    X_pd, num_cols, cat_cols, dropped_protected = _prepare_feature_matrix(
+    X_pd, num_cols, cat_cols, dropped_protected = prepare_feature_matrix(
         cv_df,
         exclude_protected=exclude_protected,
         protected_cols=protected_cols,
@@ -189,6 +206,7 @@ def train_baseline_cv(
     y = cv_df[TARGET_COL].to_numpy().astype(np.int8)
     folds = cv_df["fold"].to_numpy()
     unique_folds = sorted(int(f) for f in np.unique(folds))
+    cat_indices = list(range(len(num_cols), len(num_cols) + len(cat_cols)))
 
     oof_preds = np.full(len(y), np.nan, dtype=np.float64)
     fold_metrics: list[dict] = []
@@ -200,14 +218,14 @@ def train_baseline_cv(
         X_tr, y_tr = X_pd.iloc[tr_mask], y[tr_mask]
         X_va, y_va = X_pd.iloc[va_mask], y[va_mask]
 
-        preprocessor = _build_preprocessor(model_type, num_cols, cat_cols)
+        preprocessor = build_preprocessor(model_type, num_cols, cat_cols)
         X_tr_proc = preprocessor.fit_transform(X_tr)
         X_va_proc = preprocessor.transform(X_va)
 
         if model_type == "logreg":
             clf = LogisticRegression(
-                max_iter=1000,
                 alpha=1.0,
+                max_iter=1000,
                 random_state=random_state,
             )
             clf.fit(X_tr_proc, y_tr)
@@ -222,8 +240,9 @@ def train_baseline_cv(
                 colsample_bytree=0.8,
                 subsample=0.8,
                 subsample_freq=1,
+                force_col_wise=True,
                 random_state=random_state + fold_idx,
-                n_jobs=-1,
+                n_jobs=n_jobs,
                 verbose=-1,
             )
             clf.fit(
@@ -232,6 +251,7 @@ def train_baseline_cv(
                 eval_X=X_va_proc,
                 eval_y=y_va,
                 eval_metric="auc",
+                categorical_feature=cat_indices if cat_indices else "auto",
                 callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)],
             )
             va_proba = clf.predict_proba(X_va_proc)[:, 1]
@@ -298,8 +318,10 @@ def run_baseline_experiments(
     models: tuple[ModelType, ...] = ("logreg",),
     variants: tuple[bool, ...] = (False, True),
     oof_dir: Path = DEFAULT_OOF_DIR,
+    oof_prefix: str = "oof_baseline",
     metrics_path: Path = DEFAULT_METRICS_PATH,
     random_state: int = DEFAULT_RANDOM_STATE,
+    n_jobs: int = -1,
 ) -> list[dict]:
     """Ejecuta la batería de experimentos Baseline y guarda OOF + métricas JSON."""
     if not train_path.exists():
@@ -330,10 +352,12 @@ def run_baseline_experiments(
                 model_type=model_type,
                 exclude_protected=exclude_protected,
                 random_state=random_state,
+                n_jobs=n_jobs,
             )
 
-            oof_path = oof_dir / f"oof_baseline_{model_type}_{label}.parquet"
+            oof_path = oof_dir / f"{oof_prefix}_{model_type}_{label}.parquet"
             oof_df.write_parquet(oof_path, compression="zstd", compression_level=3)
+            metrics["train_path"] = str(train_path)
             metrics["oof_path"] = str(oof_path)
             results.append(metrics)
 
@@ -375,12 +399,19 @@ def parse_args() -> argparse.Namespace:
         help="Comparativa ADR-003 con/sin CODE_GENDER y DAYS_BIRTH (por defecto: both).",
     )
     parser.add_argument("--oof-dir", type=Path, default=DEFAULT_OOF_DIR)
+    parser.add_argument("--oof-prefix", type=str, default="oof_baseline")
     parser.add_argument("--metrics-path", type=Path, default=DEFAULT_METRICS_PATH)
     parser.add_argument("--random-state", type=int, default=DEFAULT_RANDOM_STATE)
+    parser.add_argument("--n-jobs", type=int, default=-1)
     return parser.parse_args()
 
 
 def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+        datefmt="%H:%M:%S",
+    )
     args = parse_args()
     models: tuple[ModelType, ...] = (
         ("logreg", "lgbm") if args.model == "all" else (args.model,)
@@ -396,8 +427,10 @@ def main() -> None:
         models=models,
         variants=variants_map[args.variant],
         oof_dir=args.oof_dir,
+        oof_prefix=args.oof_prefix,
         metrics_path=args.metrics_path,
         random_state=args.random_state,
+        n_jobs=args.n_jobs,
     )
 
 

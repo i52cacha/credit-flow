@@ -1,4 +1,4 @@
-"""Tests unitarios y de integración sintética para src/merge_master.py."""
+"""Tests unitarios y de integración para src/merge_master.py (T06 / T07)."""
 
 from __future__ import annotations
 
@@ -9,12 +9,15 @@ import pandas as pd
 import pytest
 
 from src import contracts
-from src.contracts import PRIMARY_KEY, TARGET_COL
+from src.contracts import EXPECTED_TRAIN_ROWS, PRIMARY_KEY, TARGET_COL
 from src.merge_master import (
+    DEFAULT_MASTER_PATH,
     build_master_table,
     check_column_collisions,
     merge_role_dataframes,
+    validate_master_dataframe,
 )
+from src.splits import DEFAULT_SPLITS_PATH
 
 
 def _make_rol1() -> pd.DataFrame:
@@ -24,6 +27,9 @@ def _make_rol1() -> pd.DataFrame:
             TARGET_COL: np.array([0, 1, 0, 0, 1], dtype=np.int8),
             "DAYS_EMPLOYED": np.array([-500.0, np.nan, -1200.0, -300.0, -800.0], dtype=np.float32),
             "APP_DAYS_EMPLOYED_ANOM": np.array([0, 1, 0, 0, 0], dtype=np.int8),
+            "APP_MACRO_SECTOR": pd.Categorical(
+                ["Finanzas", "Industria", "Otros", "Finanzas", "Industria"]
+            ),
             "PREV_CNT_APPLICATIONS": np.array([1, 2, 0, 3, 1], dtype=np.int16),
         }
     )
@@ -62,6 +68,7 @@ def test_merge_role_dataframes_preserves_rows_and_downcasts_float32(
     assert len(master) == 5
     assert master[PRIMARY_KEY].is_unique
     assert master[PRIMARY_KEY].dtype == np.int32
+    assert isinstance(master["APP_MACRO_SECTOR"].dtype, pd.CategoricalDtype)
     # Las columnas enteras con NaN tras LEFT JOIN deben bajar de float64 -> float32
     assert master["BUR_CNT_LOANS"].dtype == np.float32
     assert master["POS_MONTHS_COUNT"].dtype == np.float32
@@ -89,6 +96,23 @@ def test_merge_aborts_on_contract_violation(monkeypatch: pytest.MonkeyPatch) -> 
         merge_role_dataframes(_make_rol1(), df2_bad, _make_rol3())
 
 
+def test_validate_master_dataframe_detects_schema_and_numeric_violations() -> None:
+    bad_master = pd.DataFrame(
+        {
+            PRIMARY_KEY: np.array([100_001, 100_001, 100_003], dtype=np.int32),
+            TARGET_COL: np.array([0, 1, 2], dtype=np.int8),
+            "BUR_RATIO_F64": np.array([1.0, np.inf, 2.5], dtype=np.float64),
+        }
+    )
+
+    errors = validate_master_dataframe(bad_master, expected_rows=5)
+    assert any("Número de filas incorrecto" in e for e in errors)
+    assert any("duplicados" in e for e in errors)
+    assert any("no binarios" in e for e in errors)
+    assert any("float64" in e for e in errors)
+    assert any("±inf" in e for e in errors)
+
+
 def test_build_master_table_end_to_end_parquet(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -108,7 +132,7 @@ def test_build_master_table_end_to_end_parquet(
 
     assert out.exists()
     reloaded = pd.read_parquet(out)
-    assert reloaded.shape == master.shape == (5, 10)
+    assert reloaded.shape == master.shape == (5, 11)
     assert reloaded.select_dtypes(include=["float64"]).empty
 
 
@@ -120,3 +144,33 @@ def test_build_master_table_raises_when_files_missing(tmp_path: Path) -> None:
             rol3_path=tmp_path / "missing3.parquet",
             output_path=tmp_path / "master.parquet",
         )
+
+
+@pytest.mark.skipif(
+    not DEFAULT_MASTER_PATH.exists(),
+    reason="data/processed/master_table.parquet aún no generado en local",
+)
+def test_real_master_table_matches_contract_and_splits() -> None:
+    """Valida el Tablón Maestro real cuando exista en local (T07)."""
+    master = pd.read_parquet(DEFAULT_MASTER_PATH)
+
+    errors = validate_master_dataframe(master, expected_rows=EXPECTED_TRAIN_ROWS)
+    assert errors == [], "Errores en master_table.parquet:\n" + "\n".join(errors)
+
+    cols = list(master.columns)
+    assert any(c.startswith(("APP_", "PREV_")) for c in cols), "Faltan columnas de rol1 (APP_/PREV_)."
+    assert any(c.startswith(("BUR_", "BUR_BAL_")) for c in cols), "Faltan columnas de rol2 (BUR_/BUR_BAL_)."
+    assert any(c.startswith(("INS_", "POS_", "CC_")) for c in cols), "Faltan columnas de rol3 (INS_/POS_/CC_)."
+
+    # Metadatos obligatorios para auditoría Fairness (ADR-003)
+    assert "CODE_GENDER" in cols and "DAYS_BIRTH" in cols
+
+    # Alineación exacta de claves con splits.parquet (ADR-001)
+    if DEFAULT_SPLITS_PATH.exists():
+        splits_ids = set(
+            pd.read_parquet(DEFAULT_SPLITS_PATH, columns=[PRIMARY_KEY])[PRIMARY_KEY]
+            .astype(np.int64)
+            .tolist()
+        )
+        master_ids = set(master[PRIMARY_KEY].astype(np.int64).tolist())
+        assert master_ids == splits_ids, "Los SK_ID_CURR de master_table no coinciden con splits.parquet."

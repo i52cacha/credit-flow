@@ -18,34 +18,39 @@ credit-flow/
 ├── data/                               # Ignorado en Git (salvo .gitkeep y demo/)
 │   ├── demo/                           # Mini-muestra anonimizada para Streamlit Cloud
 │   ├── interim/                        # Tablas originales convertidas a Parquet (zstd)
-│   ├── processed/                      # features_rol1/2/3.parquet y master_table.parquet
+│   ├── processed/                      # splits, features_rol1/2/3.parquet, oof_*.parquet y master_table.parquet
 │   └── raw/                            # CSV originales descargados de Kaggle
 ├── docs/                               # Documentación y metadatos de referencia
 │   ├── DATA_CONTRACT.md                # Reglas técnicas del esquema de datos
-│   ├── DECISIONS.md                    # Registro de decisiones (T01 y futuras fases)
+│   ├── DECISIONS.md                    # Registro de decisiones (ADR-001 a ADR-003)
+│   ├── EXPERIMENTS.md                  # Registro de métricas CV OOF, deltas y cobertura
 │   ├── HomeCredit_columns_description.md  # Diccionario original de variables
-│   └── ROADMAP.md                      # Desglose de tareas, entregables y hitos (8 semanas)
-├── models/                             # Artefactos locales (.joblib, ignorado en Git)
-├── notebooks/                                  # Plantillas por rol (Fase 1: 01–04 | Fase 2: 05–08)
-│   ├── 01_rol1_solicitudes_y_macro.ipynb       # Rol 1 — Limpieza, prev_app y macro (T03)
-│   ├── 02_rol2_buro_externo.ipynb              # Rol 2 — Agregaciones bureau/balance (T04)
-│   ├── 03_rol3_pagos_y_tarjetas.ipynb          # Rol 3 — Cuotas, POS y tarjetas (T05)
-│   ├── 04_rol4_modelado_core.ipynb             # Rol 4 — Splits, Baseline y V1 (T02, T07, T08)
-│   ├── 05_rol1_calibracion_y_costes.ipynb      # Rol 1 — Calibración y matriz en € (T09, T12)
-│   ├── 06_rol2_shap_y_dice.ipynb               # Rol 2 — SHAP y contrafactuales DiCE (T13)
-│   ├── 07_rol3_auditoria_fairness.ipynb        # Rol 3 — Auditoría Fairness EU AI Act (T14)
-│   └── 08_rol4_tuning_y_evaluacion_final.ipynb # Rol 4 — Tuning, hold-out y demo (T11, T15)
+│   └── ROADMAP.md                      # Plan de trabajo, dependencias y guion (8 semanas)
+├── models/                             # Artefactos locales (.joblib y *_metrics.json; ignorado en Git)
+├── notebooks/                                   # Plantillas por rol (Fase 1: 01–04 | Fase 2: 05–08)
+│   ├── 01_rol1_solicitudes_y_macro.ipynb        # Rol 1 — Limpieza, prev_app y macro (T03)
+│   ├── 02_rol2_buro_externo.ipynb               # Rol 2 — Agregaciones bureau/balance (T04)
+│   ├── 03_rol3_pagos_y_tarjetas.ipynb           # Rol 3 — Cuotas, POS y tarjetas (T05)
+│   ├── 04_rol4_modelado_core.ipynb              # Rol 4 — Splits, Baseline y V1 (T02, T07, T08)
+│   ├── 05_rol1_calibracion_y_costes.ipynb       # Rol 1 — Calibración y matriz en € (T09, T12)
+│   ├── 06_rol2_shap_y_dice.ipynb                # Rol 2 — SHAP y contrafactuales DiCE (T13)
+│   ├── 07_rol3_auditoria_fairness.ipynb         # Rol 3 — Auditoría Fairness EU AI Act (T14)
+│   └── 08_rol4_tuning_y_evaluacion_final.ipynb  # Rol 4 — Tuning, hold-out y demo (T11, T15)
 ├── scripts/                            # Utilidades CLI puntuales (ingesta y conversión)
 │   └── convert_csv_to_parquet.py       # Conversión única CSV -> Parquet (Polars)
 ├── src/                                # Módulos importables del pipeline
+│   ├── baseline.py                     # Modelo Baseline CV sin leakage (LogReg y LightGBM) (T02 / ADR-003)
 │   ├── contracts.py                    # Contrato de columnas y validadores de esquema
 │   ├── merge_master.py                 # Ensamblaje del Tablón Maestro (307.511 filas)
-│   └── ...                             # Modelado, calibración, XAI y fairness
+│   ├── splits.py                       # Partición determinista Hold-out 20% + StratifiedKFold(5) (CV 5-fold)
+│   ├── train.py                        # Entrenamiento LightGBM / XGBoost y .joblib
+│   └── ...                             # Calibración, costes (€), XAI y fairness
 ├── tests/                              # Suite pytest (contratos, integridad, anti-leakage)
-│   ├── test_baseline.py                # Tests anti-leakage de hold-out y atributos protegidos
+│   ├── test_baseline.py                # Anti-leakage de hold-out y atributos protegidos, comparativa ADR-003 del baseline
 │   ├── test_contracts.py               # Validación de contratos por rol
 │   ├── test_merge_master.py            # Validación del ensamblaje y downcast float32
-│   └── test_splits.py                  # Validación de determinismo y estratificación (ADR-001)
+│   ├── test_splits.py                  # Determinismo, no solapamiento y estratificación (ADR-001)
+│   └── test_train.py                   # Anti-leakage, .joblib e inferencia (LGBM/XGB)
 ├── .gitignore
 ├── pytest.ini
 ├── README.md
@@ -82,17 +87,31 @@ Comprueba que todas las librerías del entorno cargan correctamente:
 python -c "import polars, pyarrow, pandas, numpy, sklearn, lightgbm, xgboost, scipy, joblib, shap, dice_ml, fairlearn, streamlit, plotly, matplotlib, seaborn, pytest; print('OK')"
 ```
 
+> **Nota para ejecutar notebooks en local (JupyterLab / VS Code):** si vas a trabajar con los archivos de `notebooks/`, instala `ipykernel` con el entorno activado y registra el kernel una única vez:
+> ```bash
+> pip install ipykernel
+> python -m ipykernel install --user --name=credit-flow --display-name="Python 3.14 (credit-flow)"
+> ```
+> Después selecciona **Python 3.14 (credit-flow)** como kernel en tu editor.
+
 ### 2. Preparar los datos en local
 
-Los archivos de datos **no se suben a GitHub** (están en `.gitignore`). Cada integrante debe disponer de ellos en local siguiendo estos dos pasos:
+Los archivos de datos **no se suben a GitHub** (están en `.gitignore`). Cada integrante debe disponer de ellos en local siguiendo estos tres pasos:
 
 1. **Descargar los archivos `.csv` en `data/raw/`** mediante una de estas opciones:
    * **Opción A (desde Kaggle):** Descarga el dataset de [Home Credit Default Risk](https://www.kaggle.com/competitions/home-credit-default-risk/data).
    * **Opción B (desde Drive del equipo):** Descárgalos desde [la carpeta compartida](https://drive.google.com/drive/folders/190-qNoYHs_QwKGxDIRTfCYLtZM6sLzXm).
 
 2. **Convertir los CSV a Parquet** (una única vez, desde la raíz del repositorio):
+
    ```bash
    python scripts/convert_csv_to_parquet.py
+   ```
+
+3. **Generar el índice fijo de particiones (ADR-001)** (determinista, `random_state=42`):
+
+   ```bash
+   python -m src.splits
    ```
 
 ---
@@ -117,6 +136,21 @@ Cada integrante trabaja en paralelo sobre sus tablas y exporta su entrega en `da
 3. **Nombres:** `UPPER_SNAKE_CASE` ASCII (`^[A-Z0-9_]+$`), sin duplicados y con el prefijo asignado al rol.
 4. **Tipos y limpieza:** flotantes en `float32`, cero infinitos (`±inf → NaN`), sin columnas constantes y sin imputación global (los `NaN` se gestionan en pipeline por fold para evitar *data leakage*).
 5. **Anti-leakage y centinelas:** filtros temporales estrictos (`DAYS_CREDIT <= 0`, `MONTHS_BALANCE <= 0`, `DAYS_INSTALMENT <= 0`) y sustitución de `DAYS_EMPLOYED == 365243` por `NaN` + flag `APP_DAYS_EMPLOYED_ANOM`.
+
+---
+
+## Resultados experimentales (CV 5-Fold OOF)
+
+Métricas evaluadas exclusivamente sobre `split == "train"` (246.008 filas; Hold-out Test 20 % aislado conforme a ADR-001). Consulta el detalle por fold, deltas y cobertura de tests en [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
+
+| Experimento | Dataset | Modelo | Variante (ADR-003) | OOF ROC-AUC | OOF PR-AUC | OOF Brier |
+| :--- | :--- | :---: | :--- | :---: | :---: | :---: |
+| `T02` Baseline | `application_train` (120 vars) | `logreg` | `with_protected` | 0.74426 | 0.21862 | 0.06889 |
+| `T02` Baseline | `application_train` (118 vars) | `logreg` | `without_protected` | 0.74216 | 0.21730 | 0.06897 |
+| `T02` Baseline | `application_train` (120 vars) | `lgbm` | `with_protected` | 0.75575 | 0.23792 | 0.06805 |
+| `T02` Baseline | `application_train` (118 vars) | `lgbm` | `without_protected` | 0.75251 | 0.23318 | 0.06827 |
+| Benchmark `rol1` | `features_rol1` (141 vars) | `lgbm` | `with_protected` | **0.77065** | **0.25592** | **0.06716** |
+| Benchmark `rol1` | `features_rol1` (139 vars) | `lgbm` | `without_protected` | **0.76755** | **0.25296** | **0.06733** |
 
 ---
 
@@ -158,33 +192,22 @@ pytest
 
 > **Importante:** Nunca subas archivos `.csv`, `.zip`, `.parquet` ni modelos grandes a Git (el `.gitignore` debería bloquearlos; no fuerces su subida). Antes de hacer *commit* sobre un notebook en `notebooks/`, limpia las salidas pesadas (*Clear All Outputs*) si contiene tablas largas o gráficos embebidos para mantener limpios los *diffs* en las Pull Requests.
 
-### Generar particiones fijas (ADR-001)
+### Comandos principales del pipeline
 
 ```bash
+# 1. Partición determinista Hold-out 20 % + StratifiedKFold(5) (ADR-001)
 python -m src.splits
-```
 
-### Ejecutar el modelo Baseline (T02 / ADR-003)
-
-```bash
+# 2. Baseline T02 sobre application_train crudo (LogReg y LightGBM, con/sin protegidas)
 python -m src.baseline --model all --variant both
-```
 
-### Ensamblar el Tablón Maestro (T07)
-
-```bash
+# 3. Ensamblaje del Tablón Maestro (cuando existan features_rol1/2/3.parquet)
 python -m src.merge_master
-```
 
-### Lanzar la aplicación Streamlit
+# 4. Entrenamiento LightGBM / XGBoost (ejemplo sobre master_table.parquet en T08)
+python -m src.train --input data/processed/master_table.parquet --tag v1 --model all --variant both --fit-final
 
-```bash
-streamlit run app/streamlit_app.py
-```
-
-### Lanzar la aplicación Streamlit
-
-```bash
+# 5. Lanzar la aplicación Streamlit
 streamlit run app/streamlit_app.py
 ```
 
@@ -198,4 +221,4 @@ streamlit run app/streamlit_app.py
 * **Semana 6 (Code Freeze):** Integración final en Streamlit Cloud, CI/CD al 100 % y cierre de repositorio `v1.0`.
 * **Semanas 7–8:** Deck ejecutivo, ensayos cronometrados (6 min) y defensa final.
 
-Consulta el desglose completo de tareas por rol y entregables en [`docs/ROADMAP.md`](docs/ROADMAP.md) (el seguimiento vivo de estado semanal se mantiene en [CreditFlow_Flujo_Trabajo_8_Semanas.xlsx](https://docs.google.com/spreadsheets/d/1uHV2gd5vwQvPowa8gwSGxlXW-KH78DJS/edit?usp=drive_link&ouid=111029263677803246829&rtpof=true&sd=true)).
+Consulta el desglose completo de tareas (`T01`–`T18`), cronograma y guion de defensa en [`docs/ROADMAP.md`](docs/ROADMAP.md). El seguimiento vivo semanal se mantiene en [`CreditFlow_Flujo_Trabajo_8_Semanas.xlsx`](https://docs.google.com/spreadsheets/d/1uHV2gd5vwQvPowa8gwSGxlXW-KH78DJS/edit?usp=drive_link&ouid=111029263677803246829&rtpof=true&sd=true) en Drive.

@@ -29,11 +29,6 @@ TEST_FOLD_VALUE = -1
 
 REQUIRED_SPLIT_COLS = (PRIMARY_KEY, "split", "fold")
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-    datefmt="%H:%M:%S",
-)
 logger = logging.getLogger(__name__)
 
 
@@ -66,7 +61,7 @@ def create_splits_dataframe(
     # Ordenar por clave primaria garantiza determinismo independiente del orden de entrada
     base = base.sort(PRIMARY_KEY)
     n_rows = base.height
-    ids = base[PRIMARY_KEY].to_numpy()
+    ids_series = base[PRIMARY_KEY].cast(pl.Int32)
     y = base[TARGET_COL].to_numpy()
 
     idx_all = np.arange(n_rows)
@@ -87,7 +82,7 @@ def create_splits_dataframe(
 
     return pl.DataFrame(
         {
-            PRIMARY_KEY: pl.Series(ids, dtype=pl.Int32),
+            PRIMARY_KEY: ids_series,
             "split": pl.Series(splits.tolist(), dtype=pl.String),
             "fold": pl.Series(folds, dtype=pl.Int8),
         }
@@ -155,32 +150,40 @@ def validate_splits_dataframe(
                     "Los SK_ID_CURR de splits no coinciden exactamente con application_train."
                 )
             else:
+                pk_dtype = splits_df.schema[PRIMARY_KEY]
                 joined = splits_df.join(
-                    target_df.select([PRIMARY_KEY, TARGET_COL]),
+                    target_df.select(
+                        [pl.col(PRIMARY_KEY).cast(pk_dtype), pl.col(TARGET_COL)]
+                    ),
                     on=PRIMARY_KEY,
                     how="inner",
                 )
-                global_rate = float(joined[TARGET_COL].mean())
+                if joined.height == 0:
+                    errors.append("El cruce entre splits y target_df quedó vacío.")
+                else:
+                    global_rate = float(joined[TARGET_COL].mean())
 
-                by_split = joined.group_by("split").agg(pl.col(TARGET_COL).mean().alias("rate"))
-                for row in by_split.iter_rows(named=True):
-                    if abs(row["rate"] - global_rate) > max_rate_diff:
-                        errors.append(
-                            f"Desviación de estratificación en split='{row['split']}': "
-                            f"{row['rate']:.4f} vs global {global_rate:.4f}."
-                        )
+                    by_split = joined.group_by("split").agg(
+                        pl.col(TARGET_COL).mean().alias("rate")
+                    )
+                    for row in by_split.iter_rows(named=True):
+                        if abs(row["rate"] - global_rate) > max_rate_diff:
+                            errors.append(
+                                f"Desviación de estratificación en split='{row['split']}': "
+                                f"{row['rate']:.4f} vs global {global_rate:.4f}."
+                            )
 
-                by_fold = (
-                    joined.filter(pl.col("split") == "train")
-                    .group_by("fold")
-                    .agg(pl.col(TARGET_COL).mean().alias("rate"))
-                )
-                for row in by_fold.iter_rows(named=True):
-                    if abs(row["rate"] - global_rate) > max_rate_diff:
-                        errors.append(
-                            f"Desviación de estratificación en fold={row['fold']}: "
-                            f"{row['rate']:.4f} vs global {global_rate:.4f}."
-                        )
+                    by_fold = (
+                        joined.filter(pl.col("split") == "train")
+                        .group_by("fold")
+                        .agg(pl.col(TARGET_COL).mean().alias("rate"))
+                    )
+                    for row in by_fold.iter_rows(named=True):
+                        if abs(row["rate"] - global_rate) > max_rate_diff:
+                            errors.append(
+                                f"Desviación de estratificación en fold={row['fold']}: "
+                                f"{row['rate']:.4f} vs global {global_rate:.4f}."
+                            )
 
     return errors
 
@@ -192,6 +195,7 @@ def build_splits_file(
     n_splits: int = DEFAULT_N_SPLITS,
     random_state: int = DEFAULT_RANDOM_STATE,
     expected_rows: int | None = EXPECTED_TRAIN_ROWS,
+    max_rate_diff: float = 0.005,
 ) -> pl.DataFrame:
     """Lee SK_ID_CURR y TARGET en Polars, genera splits.parquet y registra el resumen."""
     if not train_path.exists():
@@ -200,7 +204,9 @@ def build_splits_file(
         )
 
     logger.info("Leyendo claves y target desde %s ...", train_path)
-    df_target = pl.read_parquet(train_path, columns=[PRIMARY_KEY, TARGET_COL])
+    df_target = pl.read_parquet(train_path, columns=[PRIMARY_KEY, TARGET_COL]).with_columns(
+        pl.col(PRIMARY_KEY).cast(pl.Int32)
+    )
 
     splits_df = create_splits_dataframe(
         df_target,
@@ -214,6 +220,7 @@ def build_splits_file(
         target_df=df_target,
         expected_rows=expected_rows,
         n_splits=n_splits,
+        max_rate_diff=max_rate_diff,
     )
     if errors:
         raise ValueError("Falló la validación de splits:\n  - " + "\n  - ".join(errors))
@@ -256,6 +263,11 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+        datefmt="%H:%M:%S",
+    )
     args = parse_args()
     build_splits_file(
         train_path=args.train_path,

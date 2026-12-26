@@ -255,6 +255,7 @@ data/demo/*
 # Artefactos de modelos y tracking local
 models/*
 !models/.gitkeep
+!models/*_metrics.json
 *.joblib
 *.pkl
 *.pickle
