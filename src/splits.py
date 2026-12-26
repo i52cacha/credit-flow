@@ -1,0 +1,270 @@
+"""Generación determinista y validación de particiones (ADR-001) para CreditFlow.
+
+Crea un índice fijo en data/processed/splits.parquet a partir de application_train.parquet:
+    - Hold-out Test estratificado (20 %, intocable hasta evaluación final): split='test', fold=-1
+    - Train + CV estratificado (80 %, StratifiedKFold(5)): split='train', fold in {0..4}
+
+Uso desde la raíz del repositorio:
+    python -m src.splits
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+from sklearn.model_selection import StratifiedKFold, train_test_split
+
+from src.contracts import EXPECTED_TRAIN_ROWS, PRIMARY_KEY, TARGET_COL
+
+DEFAULT_TRAIN_PATH = Path("data/interim/application_train.parquet")
+DEFAULT_SPLITS_PATH = Path("data/processed/splits.parquet")
+DEFAULT_TEST_SIZE = 0.20
+DEFAULT_N_SPLITS = 5
+DEFAULT_RANDOM_STATE = 42
+TEST_FOLD_VALUE = -1
+
+REQUIRED_SPLIT_COLS = (PRIMARY_KEY, "split", "fold")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger(__name__)
+
+
+def create_splits_dataframe(
+    df: pl.DataFrame,
+    test_size: float = DEFAULT_TEST_SIZE,
+    n_splits: int = DEFAULT_N_SPLITS,
+    random_state: int = DEFAULT_RANDOM_STATE,
+) -> pl.DataFrame:
+    """Construye el DataFrame determinista de particiones (Hold-out + StratifiedKFold)."""
+    missing_cols = [c for c in (PRIMARY_KEY, TARGET_COL) if c not in df.columns]
+    if missing_cols:
+        raise ValueError(f"Faltan columnas obligatorias para crear splits: {missing_cols}")
+
+    if not (0.0 < test_size < 1.0):
+        raise ValueError(f"test_size debe estar en (0, 1); recibido: {test_size}")
+    if n_splits < 2:
+        raise ValueError(f"n_splits debe ser >= 2; recibido: {n_splits}")
+
+    base = df.select([PRIMARY_KEY, TARGET_COL])
+    if base[PRIMARY_KEY].null_count() > 0 or base[TARGET_COL].null_count() > 0:
+        raise ValueError("SK_ID_CURR y TARGET no pueden contener nulos.")
+    if base[PRIMARY_KEY].n_unique() != base.height:
+        raise ValueError("SK_ID_CURR contiene duplicados.")
+
+    invalid_targets = set(base[TARGET_COL].unique().to_list()) - {0, 1}
+    if invalid_targets:
+        raise ValueError(f"TARGET debe ser binario {{0, 1}}; encontrados: {invalid_targets}")
+
+    # Ordenar por clave primaria garantiza determinismo independiente del orden de entrada
+    base = base.sort(PRIMARY_KEY)
+    n_rows = base.height
+    ids = base[PRIMARY_KEY].to_numpy()
+    y = base[TARGET_COL].to_numpy()
+
+    idx_all = np.arange(n_rows)
+    idx_train, _idx_test = train_test_split(
+        idx_all,
+        test_size=test_size,
+        stratify=y,
+        random_state=random_state,
+    )
+
+    splits = np.full(n_rows, "test", dtype=object)
+    splits[idx_train] = "train"
+
+    folds = np.full(n_rows, TEST_FOLD_VALUE, dtype=np.int8)
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+    for fold_idx, (_, val_pos) in enumerate(skf.split(idx_train, y[idx_train])):
+        folds[idx_train[val_pos]] = fold_idx
+
+    return pl.DataFrame(
+        {
+            PRIMARY_KEY: pl.Series(ids, dtype=pl.Int32),
+            "split": pl.Series(splits.tolist(), dtype=pl.String),
+            "fold": pl.Series(folds, dtype=pl.Int8),
+        }
+    )
+
+
+def validate_splits_dataframe(
+    splits_df: pl.DataFrame,
+    target_df: pl.DataFrame | None = None,
+    expected_rows: int | None = None,
+    n_splits: int = DEFAULT_N_SPLITS,
+    max_rate_diff: float = 0.02,
+) -> list[str]:
+    """Valida integridad, no solapamiento y estratificación del archivo de splits."""
+    errors: list[str] = []
+
+    missing_cols = [c for c in REQUIRED_SPLIT_COLS if c not in splits_df.columns]
+    if missing_cols:
+        return [f"Faltan columnas obligatorias en splits: {missing_cols}"]
+
+    if expected_rows is not None and splits_df.height != expected_rows:
+        errors.append(
+            f"Número de filas incorrecto: {splits_df.height} (esperado: {expected_rows})."
+        )
+
+    for col in REQUIRED_SPLIT_COLS:
+        n_nulls = splits_df[col].null_count()
+        if n_nulls > 0:
+            errors.append(f"La columna '{col}' contiene {n_nulls} nulos.")
+
+    if splits_df[PRIMARY_KEY].n_unique() != splits_df.height:
+        errors.append(f"'{PRIMARY_KEY}' contiene duplicados en splits.")
+
+    split_values = set(splits_df["split"].drop_nulls().unique().to_list())
+    if split_values != {"train", "test"}:
+        errors.append(
+            f"Valores inválidos en 'split': {split_values} (esperado: {{'train', 'test'}})."
+        )
+
+    test_folds = set(
+        splits_df.filter(pl.col("split") == "test")["fold"].drop_nulls().unique().to_list()
+    )
+    if test_folds and test_folds != {TEST_FOLD_VALUE}:
+        errors.append(
+            f"Las filas de test deben tener fold={TEST_FOLD_VALUE}; encontrado: {test_folds}."
+        )
+
+    expected_train_folds = set(range(n_splits))
+    train_folds = set(
+        splits_df.filter(pl.col("split") == "train")["fold"].drop_nulls().unique().to_list()
+    )
+    if train_folds != expected_train_folds:
+        errors.append(
+            f"Los folds de train deben ser {expected_train_folds}; encontrado: {train_folds}."
+        )
+
+    if target_df is not None:
+        if PRIMARY_KEY not in target_df.columns or TARGET_COL not in target_df.columns:
+            errors.append("target_df debe contener SK_ID_CURR y TARGET para validar estratificación.")
+        else:
+            split_ids = set(splits_df[PRIMARY_KEY].to_list())
+            target_ids = set(target_df[PRIMARY_KEY].to_list())
+            if split_ids != target_ids:
+                errors.append(
+                    "Los SK_ID_CURR de splits no coinciden exactamente con application_train."
+                )
+            else:
+                joined = splits_df.join(
+                    target_df.select([PRIMARY_KEY, TARGET_COL]),
+                    on=PRIMARY_KEY,
+                    how="inner",
+                )
+                global_rate = float(joined[TARGET_COL].mean())
+
+                by_split = joined.group_by("split").agg(pl.col(TARGET_COL).mean().alias("rate"))
+                for row in by_split.iter_rows(named=True):
+                    if abs(row["rate"] - global_rate) > max_rate_diff:
+                        errors.append(
+                            f"Desviación de estratificación en split='{row['split']}': "
+                            f"{row['rate']:.4f} vs global {global_rate:.4f}."
+                        )
+
+                by_fold = (
+                    joined.filter(pl.col("split") == "train")
+                    .group_by("fold")
+                    .agg(pl.col(TARGET_COL).mean().alias("rate"))
+                )
+                for row in by_fold.iter_rows(named=True):
+                    if abs(row["rate"] - global_rate) > max_rate_diff:
+                        errors.append(
+                            f"Desviación de estratificación en fold={row['fold']}: "
+                            f"{row['rate']:.4f} vs global {global_rate:.4f}."
+                        )
+
+    return errors
+
+
+def build_splits_file(
+    train_path: Path = DEFAULT_TRAIN_PATH,
+    output_path: Path = DEFAULT_SPLITS_PATH,
+    test_size: float = DEFAULT_TEST_SIZE,
+    n_splits: int = DEFAULT_N_SPLITS,
+    random_state: int = DEFAULT_RANDOM_STATE,
+    expected_rows: int | None = EXPECTED_TRAIN_ROWS,
+) -> pl.DataFrame:
+    """Lee SK_ID_CURR y TARGET en Polars, genera splits.parquet y registra el resumen."""
+    if not train_path.exists():
+        raise FileNotFoundError(
+            f"No existe {train_path}. Ejecuta primero: python scripts/convert_csv_to_parquet.py"
+        )
+
+    logger.info("Leyendo claves y target desde %s ...", train_path)
+    df_target = pl.read_parquet(train_path, columns=[PRIMARY_KEY, TARGET_COL])
+
+    splits_df = create_splits_dataframe(
+        df_target,
+        test_size=test_size,
+        n_splits=n_splits,
+        random_state=random_state,
+    )
+
+    errors = validate_splits_dataframe(
+        splits_df,
+        target_df=df_target,
+        expected_rows=expected_rows,
+        n_splits=n_splits,
+    )
+    if errors:
+        raise ValueError("Falló la validación de splits:\n  - " + "\n  - ".join(errors))
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    splits_df.write_parquet(output_path, compression="zstd", compression_level=3)
+
+    summary = (
+        splits_df.join(df_target, on=PRIMARY_KEY, how="inner")
+        .group_by(["split", "fold"])
+        .agg(
+            pl.len().alias("n_rows"),
+            pl.col(TARGET_COL).mean().alias("target_rate"),
+        )
+        .sort(["split", "fold"])
+    )
+    logger.info("Particiones guardadas en %s (%d filas):", output_path, splits_df.height)
+    for row in summary.iter_rows(named=True):
+        logger.info(
+            "  split=%-5s | fold=%2d | filas=%6d | target_rate=%.4f",
+            row["split"],
+            row["fold"],
+            row["n_rows"],
+            row["target_rate"],
+        )
+
+    return splits_df
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Genera data/processed/splits.parquet (Hold-out 20% + StratifiedKFold(5))."
+    )
+    parser.add_argument("--train-path", type=Path, default=DEFAULT_TRAIN_PATH)
+    parser.add_argument("--output", type=Path, default=DEFAULT_SPLITS_PATH)
+    parser.add_argument("--test-size", type=float, default=DEFAULT_TEST_SIZE)
+    parser.add_argument("--n-splits", type=int, default=DEFAULT_N_SPLITS)
+    parser.add_argument("--random-state", type=int, default=DEFAULT_RANDOM_STATE)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    build_splits_file(
+        train_path=args.train_path,
+        output_path=args.output,
+        test_size=args.test_size,
+        n_splits=args.n_splits,
+        random_state=args.random_state,
+    )
+
+
+if __name__ == "__main__":
+    main()

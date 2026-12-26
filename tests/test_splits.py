@@ -1,0 +1,120 @@
+"""Tests unitarios y de integración sintética para src/splits.py (ADR-001)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+import pytest
+
+from src.contracts import PRIMARY_KEY, TARGET_COL
+from src.splits import (
+    TEST_FOLD_VALUE,
+    build_splits_file,
+    create_splits_dataframe,
+    validate_splits_dataframe,
+)
+
+
+def _make_synthetic_target_df(n_rows: int = 1_000, positive_rate: float = 0.08) -> pl.DataFrame:
+    n_pos = int(round(n_rows * positive_rate))
+    targets = np.array([1] * n_pos + [0] * (n_rows - n_pos), dtype=np.int8)
+    rng = np.random.default_rng(123)
+    rng.shuffle(targets)
+    return pl.DataFrame(
+        {
+            PRIMARY_KEY: pl.Series(np.arange(100_000, 100_000 + n_rows, dtype=np.int32)),
+            TARGET_COL: pl.Series(targets, dtype=pl.Int8),
+        }
+    )
+
+
+def test_create_splits_is_deterministic_even_when_input_is_shuffled() -> None:
+    df = _make_synthetic_target_df(500)
+    df_shuffled = df.sample(fraction=1.0, shuffle=True, seed=99)
+
+    s1 = create_splits_dataframe(df, test_size=0.20, n_splits=5, random_state=42)
+    s2 = create_splits_dataframe(df_shuffled, test_size=0.20, n_splits=5, random_state=42)
+
+    assert s1.equals(s2)
+
+
+def test_create_splits_proportions_dtypes_and_no_overlap() -> None:
+    df = _make_synthetic_target_df(1_000)
+    splits_df = create_splits_dataframe(df, test_size=0.20, n_splits=5, random_state=42)
+
+    assert splits_df.height == 1_000
+    assert splits_df.schema == {
+        PRIMARY_KEY: pl.Int32,
+        "split": pl.String,
+        "fold": pl.Int8,
+    }
+
+    train_ids = set(splits_df.filter(pl.col("split") == "train")[PRIMARY_KEY].to_list())
+    test_ids = set(splits_df.filter(pl.col("split") == "test")[PRIMARY_KEY].to_list())
+
+    assert len(train_ids) == 800
+    assert len(test_ids) == 200
+    assert train_ids.isdisjoint(test_ids)
+
+    test_folds = set(splits_df.filter(pl.col("split") == "test")["fold"].unique().to_list())
+    train_folds = set(splits_df.filter(pl.col("split") == "train")["fold"].unique().to_list())
+    assert test_folds == {TEST_FOLD_VALUE}
+    assert train_folds == {0, 1, 2, 3, 4}
+
+
+def test_create_splits_preserves_stratification() -> None:
+    df = _make_synthetic_target_df(1_000, positive_rate=0.08)
+    splits_df = create_splits_dataframe(df, test_size=0.20, n_splits=5, random_state=42)
+
+    errors = validate_splits_dataframe(
+        splits_df,
+        target_df=df,
+        expected_rows=1_000,
+        n_splits=5,
+        max_rate_diff=0.01,
+    )
+    assert errors == []
+
+
+def test_validate_splits_detects_corrupted_test_fold_and_duplicates() -> None:
+    df = _make_synthetic_target_df(200)
+    splits_df = create_splits_dataframe(df, test_size=0.20, n_splits=5, random_state=42)
+
+    # Corromper un fold de test (0 en lugar de -1) y duplicar una fila
+    corrupted = splits_df.with_columns(
+        pl.when(pl.col("split") == "test").then(pl.lit(0, dtype=pl.Int8)).otherwise(pl.col("fold")).alias("fold")
+    )
+    corrupted = pl.concat([corrupted, corrupted.head(1)])
+
+    errors = validate_splits_dataframe(corrupted, expected_rows=200, n_splits=5)
+    assert any("duplicados" in e for e in errors)
+    assert any("fold=-1" in e for e in errors)
+
+
+def test_build_splits_file_end_to_end_parquet(tmp_path: Path) -> None:
+    df = _make_synthetic_target_df(500)
+    train_path = tmp_path / "application_train.parquet"
+    out_path = tmp_path / "splits.parquet"
+    df.write_parquet(train_path, compression="zstd")
+
+    splits_df = build_splits_file(
+        train_path=train_path,
+        output_path=out_path,
+        expected_rows=500,
+    )
+
+    assert out_path.exists()
+    reloaded = pl.read_parquet(out_path)
+    assert reloaded.equals(splits_df)
+    assert validate_splits_dataframe(reloaded, target_df=df, expected_rows=500) == []
+
+
+def test_build_splits_file_raises_when_input_missing(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="convert_csv_to_parquet"):
+        build_splits_file(
+            train_path=tmp_path / "missing.parquet",
+            output_path=tmp_path / "splits.parquet",
+            expected_rows=10,
+        )
