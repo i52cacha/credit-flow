@@ -2,7 +2,7 @@
 
 Planificación maestra de **8 semanas** (*working backwards*) organizada en dos fases paralelas con un **Checkpoint con Tutor** en Semana 4–5, **Code Freeze** en Semana 6 y **Defensa Final de 6 minutos** en Semana 8.
 
-> **Seguimiento vivo:** Este documento congela la estructura de tareas (`T01`–`T18`), dependencias, hitos y guion de defensa. El estado semanal actualizado (*Pendiente / En curso / Completada*) y los posibles bloqueos se gestionan en `CreditFlow_Flujo_Trabajo_8_Semanas.xlsx` en la carpeta compartida de Drive del equipo.
+> **Seguimiento vivo:** Este documento congela la estructura de tareas (`T01`–`T18`), dependencias, hitos y guion de defensa. El estado semanal actualizado (*Pendiente / En curso / Completada*) y los posibles bloqueos se gestionan en [`CreditFlow_Flujo_Trabajo_8_Semanas.xlsx`](https://docs.google.com/spreadsheets/d/1uHV2gd5vwQvPowa8gwSGxlXW-KH78DJS/edit?usp=drive_link&ouid=111029263677803246829&rtpof=true&sd=true) en la carpeta compartida de Drive del equipo.
 
 ---
 
@@ -12,14 +12,14 @@ Planificación maestra de **8 semanas** (*working backwards*) organizada en dos 
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **T01** | Sem. 1 | Fase 1: Ingeniería | Equipo completo | Setup repositorio GitHub (`src/`, `tests/`, `app/`), entorno Python y contratos de columnas | Ninguna (Arranque) | T02, T03, T04, T05 | Repo creado y convenciones de prefijos cerradas |
 | **T02** | Sem. 1 | Fase 1: Ingeniería | Integrante 4 (Core) | Construcción modelo Baseline (tabla principal cruda) + pipeline `StratifiedKFold(5)` | T01 | T06, T11 | Baseline funcional con AUC/Brier base sin leakage |
-| **T03** | Sem. 1–2 | Fase 1: Ingeniería | Integrante 1 (Negocio) | Limpieza `application_train` (centinela `365243`), ratios base y cruce macroeconómico | T01 | T07 | 307.511 filas limpias y variables macro mapeadas |
-| **T04** | Sem. 1–2 | Fase 1: Ingeniería | Integrante 2 (Buró) | Agregaciones `bureau` + `bureau_balance` (27,3M filas) con filtro `DAYS_CREDIT <= 0` | T01 | T07 | 1 fila por `SK_ID_CURR` con prefijo `BUR_` sin leakage |
+| **T03** | Sem. 1–2 | Fase 1: Ingeniería | Integrante 1 (Negocio) | Limpieza `application_train` (centinela `365243`), agregación `previous_application` (1,67M), ratios base y cruce macroeconómico | T01 | T07 | 307.511 filas limpias y variables `APP_`/`PREV_` mapeadas |
+| **T04** | Sem. 1–2 | Fase 1: Ingeniería | Integrante 2 (Buró) | Agregaciones `bureau` + `bureau_balance` (27,3M filas) con filtro `DAYS_CREDIT <= 0` | T01 | T07 | 1 fila por `SK_ID_CURR` con prefijos `BUR_` / `BUR_BAL_` sin leakage |
 | **T05** | Sem. 1–2 | Fase 1: Ingeniería | Integrante 3 (Interno) | Consolidación cuotas (13,6M), `POS_CASH` (10M) y tarjetas (3,8M) en `float32` | T01 | T07 | 1 fila por `SK_ID_CURR` sin infinitos (`inf -> NaN`) |
-| **T06** | Sem. 2 | Fase 1: Ingeniería | Integrante 4 (Core) | Tests automáticos de contratos de datos (`pytest`) y agregación `previous_application` (Int. 1) | T02 | T07 | `pytest` pasa 100 % en validación de llaves y filas |
+| **T06** | Sem. 2 | Fase 1: Ingeniería | Integrante 4 (Core) | Tests automáticos de contratos de datos (`pytest`) y pipeline CI en GitHub Actions | T02 | T07 | `pytest` pasa 100 % en validación de llaves, contratos y filas |
 | **T07** | Sem. 3 | Hito Sincronización | Int. 1, 2 y 3 → Int. 4 | **ENTREGA FASE 1:** Exportación de `features_rol1/2/3.parquet` y ensamblaje Tablón Maestro | T03, T04, T05, T06 | T08 | Tablón maestro unido con 307.511 filas exactas |
 | **T08** | Sem. 3 | Fase 2: Modelado | Integrante 4 (Core) | Entrenamiento LightGBM / XGBoost V1 sobre Tablón Maestro y exportación predicciones OOF | T07 | T09, T10 | Modelo V1 supera al Baseline en ROC-AUC y PR-AUC |
 | **T09** | Sem. 4 | Fase 2: Negocio | Integrante 1 (Negocio) | Calibración preliminar de probabilidades y matriz de costes asimétricos (€) V1 | T08 | T10 | Curva de ahorro neto en € lista para tutor |
-| **T10** | Sem. 4–5 | **CHECKPOINT TUTOR** | Equipo completo | **REVISIÓN INTERMEDIA CON TUTOR:** Validación metodología, métricas V1 y enfoque XAI/DiCE | T08, T09 | T11, T12, T13 | Feedback del tutor documentado y aprobado |
+| **T10** | Sem. 4–5 | **CHECKPOINT TUTOR** | Equipo completo | **REVISIÓN INTERMEDIA CON TUTOR:** Validación metodología, métricas V1 y enfoque XAI/DiCE | T08, T09 | T11 | Feedback del tutor documentado y aprobado |
 | **T11** | Sem. 5 | Fase 2: Modelado | Integrante 4 (Core) | Ajuste post-tutor, tuning de hiperparámetros y exportación modelo definitivo (`.joblib`) | T10 | T12, T13, T14 | Modelo final congelado y serializado sin errores |
 | **T12** | Sem. 5 | Fase 2: Negocio | Integrante 1 (Negocio) | Calibración final (*Brier Score*) y optimización definitiva del umbral financiero en euros | T11 | T15 | Resultados económicos auditados en tabla final |
 | **T13** | Sem. 5 | Fase 2: XAI / Ética | Integrante 2 (Buró) | Implementación SHAP local/global y motor contrafactual DiCE (restricción edad/género) | T11 | T15 | DiCE genera 2–3 caminos accionables en `<5 seg` |
@@ -55,7 +55,7 @@ Carga total estimada del equipo (con apoyo de IA): **127 h** (~31,8 h de media p
 | **T18** | Ensayos Cronometrados y Defensa Tribunal | Equipo completo | 6 h | | | | | | | | `FIN` |
 | **TOTAL** | **Carga total estimada del equipo** | **4 integrantes** | **127 h** | *5* | *4* | *2* | *2* | *5* | *1* | *1* | *1* |
 
-*Leyenda:* `F1` = Fase 1 (Ingeniería de datos) · `F2` = Fase 2 (Modelado, Negocio y XAI/Ética) · `TUTOR` = Checkpoint intermedio · `FIN` = Congelación, presentación y defensa. *(En el Gantt, `T06` se integra en `T02`/`T03` y `T17` en `T16`).*
+*Leyenda:* `F1` = Fase 1 (Ingeniería de datos) · `F2` = Fase 2 (Modelado, Negocio y XAI/Ética) · `TUTOR` = Checkpoint intermedio · `FIN` = Congelación, presentación y defensa. *(En el Gantt, `T06` se integra en `T02` y `T17` en `T16`).*
 
 ---
 

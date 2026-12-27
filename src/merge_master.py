@@ -23,16 +23,13 @@ from src.contracts import (
     PRIMARY_KEY,
     ROLE_PATHS,
     TARGET_COL,
+    float_byte_width,
+    is_supported_feature_series,
     validate_role_dataframe,
 )
 
 DEFAULT_MASTER_PATH = Path("data/processed/master_table.parquet")
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-    datefmt="%H:%M:%S",
-)
 logger = logging.getLogger(__name__)
 
 
@@ -55,12 +52,27 @@ def check_column_collisions(role_dfs: dict[str, pd.DataFrame]) -> list[str]:
     return errors
 
 
+def _prepare_satellite_for_left_join(df: pd.DataFrame) -> pd.DataFrame:
+    """Convierte columnas bool NumPy a boolean nullable para evitar promoción a object en LEFT JOIN."""
+    numpy_bool_cols = [
+        c for c in df.columns if c != PRIMARY_KEY and df[c].dtype == np.dtype("bool")
+    ]
+    if not numpy_bool_cols:
+        return df
+    return df.astype({c: "boolean" for c in numpy_bool_cols})
+
+
 def validate_master_dataframe(
     df: pd.DataFrame,
     expected_rows: int = EXPECTED_TRAIN_ROWS,
 ) -> list[str]:
     """Valida invariantes críticos del Tablón Maestro tras el ensamblaje."""
     errors: list[str] = []
+
+    dup_cols = df.columns[df.columns.duplicated()].tolist()
+    if dup_cols:
+        errors.append(f"Columnas duplicadas en master_table: {dup_cols}.")
+        return errors
 
     if len(df) != expected_rows:
         errors.append(
@@ -80,22 +92,37 @@ def validate_master_dataframe(
     else:
         if df[TARGET_COL].isna().any():
             errors.append(f"'{TARGET_COL}' contiene valores nulos.")
-        invalid_targets = set(df[TARGET_COL].dropna().unique()) - {0, 1}
+        invalid_targets = set(df[TARGET_COL].dropna().unique().tolist()) - {0, 1}
         if invalid_targets:
             errors.append(f"'{TARGET_COL}' contiene valores no binarios: {invalid_targets}.")
 
-    dup_cols = df.columns[df.columns.duplicated()].tolist()
-    if dup_cols:
-        errors.append(f"Columnas duplicadas en master_table: {dup_cols}.")
-
-    float64_cols = df.select_dtypes(include=["float64"]).columns.tolist()
-    if float64_cols:
+    feature_cols = [c for c in df.columns if c not in (PRIMARY_KEY, TARGET_COL)]
+    unsupported_cols = [
+        f"{c}:{df[c].dtype}"
+        for c in feature_cols
+        if not is_supported_feature_series(df[c])
+    ]
+    if unsupported_cols:
         errors.append(
-            f"Columnas en float64 tras el merge ({len(float64_cols)}): {float64_cols[:5]}."
+            f"Columnas con tipos no soportados tras el merge ({len(unsupported_cols)}): "
+            f"{unsupported_cols[:5]}."
         )
 
-    float_cols = df.select_dtypes(include=["floating"]).columns
-    inf_cols = [col for col in float_cols if np.isinf(df[col].to_numpy()).any()]
+    float_cols = [c for c in feature_cols if pd.api.types.is_float_dtype(df[c].dtype)]
+    oversized_float_cols = [
+        c for c in float_cols if (float_byte_width(df[c].dtype) or 0) > 4
+    ]
+    if oversized_float_cols:
+        errors.append(
+            f"Columnas en float64 (> 4 bytes) tras el merge ({len(oversized_float_cols)}): "
+            f"{oversized_float_cols[:5]}."
+        )
+
+    inf_cols = [
+        c
+        for c in float_cols
+        if np.isinf(df[c].to_numpy(dtype=np.float64, na_value=np.nan)).any()
+    ]
     if inf_cols:
         errors.append(f"Columnas con valores ±inf ({len(inf_cols)}): {inf_cols[:5]}.")
 
@@ -113,7 +140,7 @@ def merge_role_dataframes(
         all_errors: list[str] = []
 
         rol1_errors = validate_role_dataframe(df_rol1, "rol1")
-        all_errors.extend(f"[rol1] {e}" for e in rol1_errors)
+        all_errors.extend(rol1_errors)
 
         valid_ids = (
             df_rol1[PRIMARY_KEY]
@@ -121,10 +148,10 @@ def merge_role_dataframes(
             else None
         )
         rol2_errors = validate_role_dataframe(df_rol2, "rol2", valid_ids=valid_ids)
-        all_errors.extend(f"[rol2] {e}" for e in rol2_errors)
+        all_errors.extend(rol2_errors)
 
         rol3_errors = validate_role_dataframe(df_rol3, "rol3", valid_ids=valid_ids)
-        all_errors.extend(f"[rol3] {e}" for e in rol3_errors)
+        all_errors.extend(rol3_errors)
 
         collision_errors = check_column_collisions(
             {"rol1": df_rol1, "rol2": df_rol2, "rol3": df_rol3}
@@ -147,16 +174,19 @@ def merge_role_dataframes(
         cov_rol3,
     )
 
+    df_rol2_join = _prepare_satellite_for_left_join(df_rol2)
+    df_rol3_join = _prepare_satellite_for_left_join(df_rol3)
+
     master = pd.merge(
         df_rol1,
-        df_rol2,
+        df_rol2_join,
         on=PRIMARY_KEY,
         how="left",
         validate="one_to_one",
     )
     master = pd.merge(
         master,
-        df_rol3,
+        df_rol3_join,
         on=PRIMARY_KEY,
         how="left",
         validate="one_to_one",
@@ -166,14 +196,17 @@ def merge_role_dataframes(
     master[PRIMARY_KEY] = master[PRIMARY_KEY].astype(df_rol1[PRIMARY_KEY].dtype)
 
     # En un LEFT JOIN, columnas enteras de rol2/rol3 con clientes sin match
-    # reciben NaN y pandas las promociona a float64 -> bajarlas a float32.
-    promoted_float64 = master.select_dtypes(include=["float64"]).columns.tolist()
+    # reciben NaN y pandas las promociona a float64 -> bajarlas a float32 (incl. Float64 nullable).
+    promoted_float64 = [
+        c for c in master.columns if (float_byte_width(master[c].dtype) or 0) > 4
+    ]
     if promoted_float64:
         logger.info(
             "Downcast de %d columnas promocionadas a float64 por NaN en LEFT JOIN -> float32",
             len(promoted_float64),
         )
-        master[promoted_float64] = master[promoted_float64].astype(np.float32)
+        for col in promoted_float64:
+            master[col] = master[col].to_numpy(dtype=np.float32, na_value=np.nan)
 
     master_errors = validate_master_dataframe(master, expected_rows=n_base)
     if master_errors:
@@ -241,6 +274,11 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+        datefmt="%H:%M:%S",
+    )
     args = parse_args()
     build_master_table(
         rol1_path=args.rol1,

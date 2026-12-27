@@ -24,6 +24,8 @@ def _make_valid_rol1(n: int = 5) -> pd.DataFrame:
         {
             PRIMARY_KEY: np.arange(100_001, 100_001 + n, dtype=np.int32),
             TARGET_COL: np.array([0, 1, 0, 0, 1][:n], dtype=np.int8),
+            "CODE_GENDER": pd.Series(["F", "M", "F", "F", "M"][:n], dtype="object"),
+            "DAYS_BIRTH": np.array([-12000, -15000, -18000, -11000, -16000][:n], dtype=np.int32),
             "DAYS_EMPLOYED": np.array([-500.0, np.nan, -1200.0, -300.0, -800.0][:n], dtype=np.float32),
             "APP_DAYS_EMPLOYED_ANOM": np.array([0, 1, 0, 0, 0][:n], dtype=np.int8),
             "PREV_CNT_APPLICATIONS": np.array([1, 2, 0, 3, 1][:n], dtype=np.int16),
@@ -92,6 +94,21 @@ def test_rejects_target_leakage_in_rol2_and_rol3() -> None:
     assert any("Prohibido incluir 'TARGET'" in e for e in errors)
 
 
+def test_rejects_null_and_invalid_target_in_rol1(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(contracts, "EXPECTED_TRAIN_ROWS", 5)
+
+    df_null = _make_valid_rol1()
+    df_null[TARGET_COL] = df_null[TARGET_COL].astype("float32")
+    df_null.loc[0, TARGET_COL] = np.nan
+    errors_null = validate_role_dataframe(df_null, "rol1")
+    assert any(TARGET_COL in e and "nulos" in e for e in errors_null)
+
+    df_bad = _make_valid_rol1()
+    df_bad.loc[0, TARGET_COL] = np.int8(2)
+    errors_bad = validate_role_dataframe(df_bad, "rol1")
+    assert any(TARGET_COL in e and "fuera de {0, 1}" in e for e in errors_bad)
+
+
 def test_rejects_orphan_ids() -> None:
     df2 = _make_valid_rol2()
     errors = validate_role_dataframe(df2, "rol2", valid_ids=[100_001, 100_002])
@@ -127,6 +144,65 @@ def test_rejects_sentinel_days_employed_in_rol1(monkeypatch: pytest.MonkeyPatch)
 
     errors = validate_role_dataframe(df1, "rol1")
     assert any(str(SENTINEL_DAYS_EMPLOYED) in e for e in errors)
+
+
+def test_rejects_duplicate_columns_without_crashing() -> None:
+    df2 = pd.DataFrame(
+        [[100_001, 1.0, 2.0], [100_002, 3.0, 4.0]],
+        columns=[PRIMARY_KEY, "BUR_DUP", "BUR_DUP"],
+    )
+    errors = validate_role_dataframe(df2, "rol2")
+    assert any("Columnas duplicadas" in e for e in errors)
+
+
+def test_handles_nullable_dtypes_and_rejects_nullable_float64() -> None:
+    df3 = pd.DataFrame(
+        {
+            PRIMARY_KEY: pd.Series([100_001, 100_002, 100_003], dtype="Int32"),
+            "INS_CNT_NULLABLE": pd.Series([1, pd.NA, 3], dtype="Int32"),
+            "POS_RATIO_OK": pd.Series([0.1, pd.NA, 0.5], dtype="Float32"),
+            "CC_BAD_F64": pd.Series([0.2, pd.NA, 0.8], dtype="Float64"),
+        }
+    )
+    errors = validate_role_dataframe(df3, "rol3")
+    assert any("float64" in e and "CC_BAD_F64" in e for e in errors)
+    assert not any("INS_CNT_NULLABLE" in e for e in errors)
+
+
+def test_rejects_non_integer_primary_key_and_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(contracts, "EXPECTED_TRAIN_ROWS", 5)
+    df1 = _make_valid_rol1()
+    df1[PRIMARY_KEY] = df1[PRIMARY_KEY].astype(np.float32)
+    df1[TARGET_COL] = df1[TARGET_COL].astype(np.float32)
+
+    errors = validate_role_dataframe(df1, "rol1")
+    assert any(PRIMARY_KEY in e and "entero" in e for e in errors)
+    assert any(TARGET_COL in e and "entero" in e for e in errors)
+
+
+def test_rol1_requires_audit_cols_and_validates_custom_prefixes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(contracts, "EXPECTED_TRAIN_ROWS", 5)
+    df1 = _make_valid_rol1().drop(columns=["CODE_GENDER"])
+    df1["CUSTOM_SIN_PREFIJO"] = np.array([1, 2, 3, 4, 5], dtype=np.int16)
+
+    errors = validate_role_dataframe(df1, "rol1")
+    assert any("CODE_GENDER" in e and "Fairness" in e for e in errors)
+    assert any("prefijo permitido" in e and "CUSTOM_SIN_PREFIJO" in e for e in errors)
+
+
+def test_rejects_unsupported_dtypes_without_crashing() -> None:
+    df2 = _make_valid_rol2()
+    df2["BUR_DATE"] = pd.to_datetime(["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"])
+    df2["BUR_MIXED_OBJ"] = pd.Series([1, "A", 2, "B"], dtype="object")
+    df2["BUR_LIST_OBJ"] = pd.Series([[1], [2], [3], [4]], dtype="object")
+    df2["BUR_INT_CAT"] = pd.Categorical([1, 2, 1, 2])
+
+    errors = validate_role_dataframe(df2, "rol2")
+    assert any("tipos no soportados" in e for e in errors)
+    for bad_col in ("BUR_DATE", "BUR_MIXED_OBJ", "BUR_LIST_OBJ", "BUR_INT_CAT"):
+        assert any(bad_col in e for e in errors)
 
 
 # =============================================================================

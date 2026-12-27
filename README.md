@@ -26,7 +26,7 @@ credit-flow/
 │   ├── EXPERIMENTS.md                  # Registro de métricas CV OOF, deltas y cobertura
 │   ├── HomeCredit_columns_description.md  # Diccionario original de variables
 │   └── ROADMAP.md                      # Plan de trabajo, dependencias y guion (8 semanas)
-├── models/                             # Artefactos locales (.joblib y *_metrics.json; ignorado en Git)
+├── models/                             # .joblib locales (ignorados); *_metrics.json versionados (baseline, raw_control, rol1...)
 ├── notebooks/                                   # Plantillas por rol (Fase 1: 01–04 | Fase 2: 05–08)
 │   ├── 01_rol1_solicitudes_y_macro.ipynb        # Rol 1 — Limpieza, prev_app y macro (T03)
 │   ├── 02_rol2_buro_externo.ipynb               # Rol 2 — Agregaciones bureau/balance (T04)
@@ -48,6 +48,7 @@ credit-flow/
 ├── tests/                              # Suite pytest (contratos, integridad, anti-leakage)
 │   ├── test_baseline.py                # Anti-leakage de hold-out y atributos protegidos, comparativa ADR-003 del baseline
 │   ├── test_contracts.py               # Validación de contratos por rol
+│   ├── test_convert_csv_to_parquet.py  # Conversión streaming CSV -> Parquet y downcast Int32/Float32
 │   ├── test_merge_master.py            # Validación del ensamblaje y downcast float32
 │   ├── test_splits.py                  # Determinismo, no solapamiento y estratificación (ADR-001)
 │   └── test_train.py                   # Anti-leakage, .joblib e inferencia (LGBM/XGB)
@@ -66,7 +67,7 @@ credit-flow/
 Requisitos: **Python 3.14** (recomendado mediante `venv` o `conda create -n entorno_creditflow python=3.14`).
 
 ```bash
-git clone https://github.com/i52cacha/credit-flow.git
+git clone [https://github.com/i52cacha/credit-flow.git](https://github.com/i52cacha/credit-flow.git)
 cd credit-flow
 python -m venv .venv
 source .venv/bin/activate      # macOS / Linux
@@ -145,12 +146,14 @@ Métricas evaluadas exclusivamente sobre `split == "train"` (246.008 filas; Hold
 
 | Experimento | Dataset | Modelo | Variante (ADR-003) | OOF ROC-AUC | OOF PR-AUC | OOF Brier |
 | :--- | :--- | :---: | :--- | :---: | :---: | :---: |
-| `T02` Baseline | `application_train` (120 vars) | `logreg` | `with_protected` | 0.74426 | 0.21862 | 0.06889 |
-| `T02` Baseline | `application_train` (118 vars) | `logreg` | `without_protected` | 0.74216 | 0.21730 | 0.06897 |
+| `T02` Baseline | `application_train` (120 vars) | `logreg` | `with_protected` | 0.74410 | 0.21850 | 0.06890 |
+| `T02` Baseline | `application_train` (118 vars) | `logreg` | `without_protected` | 0.74208 | 0.21720 | 0.06898 |
 | `T02` Baseline | `application_train` (120 vars) | `lgbm` | `with_protected` | 0.75575 | 0.23792 | 0.06805 |
 | `T02` Baseline | `application_train` (118 vars) | `lgbm` | `without_protected` | 0.75251 | 0.23318 | 0.06827 |
+| Control `raw_control` | `application_train` (120 vars) | `lgbm` | `with_protected` | 0.75821 | 0.24038 | 0.06793 |
+| Control `raw_control` | `application_train` (118 vars) | `lgbm` | `without_protected` | 0.75404 | 0.23621 | 0.06815 |
 | Benchmark `rol1` | `features_rol1` (141 vars) | `lgbm` | `with_protected` | **0.77065** | **0.25592** | **0.06716** |
-| Benchmark `rol1` | `features_rol1` (139 vars) | `lgbm` | `without_protected` | **0.76755** | **0.25296** | **0.06733** |
+| Benchmark `rol1` | `features_rol1` (138 vars) | `lgbm` | `without_protected` | **0.76698** | **0.25162** | **0.06738** |
 
 ---
 

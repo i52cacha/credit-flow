@@ -2,7 +2,7 @@
 
 Evalúa exclusivamente sobre split == 'train' usando los 5 folds fijos de splits.parquet
 (el Hold-out Test 20 % nunca se toca en esta fase). Soporta comparativa con y sin
-atributos protegidos (CODE_GENDER, DAYS_BIRTH) conforme a ADR-003 (Opción B).
+atributos protegidos (PROTECTED_MODEL_EXCLUSION_COLS en src/contracts.py) conforme a ADR-003 (Opción B).
 
 Uso desde la raíz del repositorio:
     python -m src.baseline --model logreg --variant both
@@ -22,31 +22,168 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import polars as pl
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-from src.contracts import PRIMARY_KEY, TARGET_COL
+from src.contracts import PRIMARY_KEY, PROTECTED_MODEL_EXCLUSION_COLS, TARGET_COL
 from src.splits import DEFAULT_SPLITS_PATH, DEFAULT_TRAIN_PATH, validate_splits_dataframe
 
-PROTECTED_COLS: tuple[str, ...] = ("CODE_GENDER", "DAYS_BIRTH")
+REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_METRICS_PATH = Path("models/baseline_metrics.json")
 DEFAULT_OOF_DIR = Path("data/processed")
 DEFAULT_RANDOM_STATE = 42
+MISSING_CATEGORY_TOKEN = "__MISSING__"
 
 ModelType = Literal["logreg", "lgbm"]
-PreprocessorType = Literal["logreg", "tree"]
+PreprocessorType = Literal["logreg", "tree", "xgb"]
 
 logger = logging.getLogger(__name__)
+
+
+class NumericSanitizer(BaseEstimator, TransformerMixin):
+    """Convierte columnas numéricas/booleanas/nullables a float32 y reemplaza ±inf por NaN."""
+
+    def __init__(self, dtype: str = "float32") -> None:
+        self.dtype = dtype
+
+    def fit(self, X: pd.DataFrame | np.ndarray, y: object = None) -> NumericSanitizer:
+        return self
+
+    def transform(self, X: pd.DataFrame | np.ndarray) -> np.ndarray:
+        target_dtype = np.dtype(self.dtype)
+        if isinstance(X, pd.DataFrame):
+            arr = X.to_numpy(dtype=target_dtype, na_value=np.nan, copy=True)
+        else:
+            raw = np.asarray(X)
+            if raw.dtype == object:
+                arr = pd.DataFrame(raw).to_numpy(
+                    dtype=target_dtype, na_value=np.nan, copy=True
+                )
+            else:
+                arr = np.array(raw, dtype=target_dtype, copy=True)
+
+        if arr.size > 0 and np.isinf(arr).any():
+            arr[np.isinf(arr)] = np.nan
+        return arr
+
+    def get_feature_names_out(self, input_features: object = None) -> np.ndarray:
+        if input_features is None:
+            raise ValueError("input_features es requerido para get_feature_names_out.")
+        return np.asarray(input_features, dtype=object)
+
+
+class CategoricalSanitizer(BaseEstimator, TransformerMixin):
+    """Normaliza categóricas (object/string/Categorical) a object sin nulos ('__MISSING__')."""
+
+    def __init__(self, missing_token: str = MISSING_CATEGORY_TOKEN) -> None:
+        self.missing_token = missing_token
+
+    def fit(self, X: pd.DataFrame | np.ndarray, y: object = None) -> CategoricalSanitizer:
+        return self
+
+    def transform(self, X: pd.DataFrame | np.ndarray) -> np.ndarray:
+        if isinstance(X, pd.DataFrame):
+            if X.shape[1] == 0:
+                return np.empty((len(X), 0), dtype=object)
+            cols = []
+            for i in range(X.shape[1]):
+                arr = X.iloc[:, i].astype("object").to_numpy(copy=True)
+                mask = pd.isna(arr)
+                if mask.any():
+                    arr[mask] = self.missing_token
+                cols.append(arr)
+            return np.column_stack(cols)
+
+        arr = np.asarray(X, dtype=object).copy()
+        if arr.ndim == 1:
+            arr = arr.reshape(-1, 1)
+        mask = pd.isna(arr)
+        if mask.any():
+            arr[mask] = self.missing_token
+        return arr
+
+    def get_feature_names_out(self, input_features: object = None) -> np.ndarray:
+        if input_features is None:
+            raise ValueError("input_features es requerido para get_feature_names_out.")
+        return np.asarray(input_features, dtype=object)
+
+
+class NativeTreePreprocessor(BaseEstimator, TransformerMixin):
+    """Preprocesador nativo vectorizado para LightGBM y XGBoost (float32 + category)."""
+
+    def __init__(
+        self,
+        num_cols: list[str],
+        cat_cols: list[str],
+        missing_token: str = MISSING_CATEGORY_TOKEN,
+    ) -> None:
+        self.num_cols = num_cols
+        self.cat_cols = cat_cols
+        self.missing_token = missing_token
+
+    def _normalize_cat_series(self, series: pd.Series) -> pd.Series:
+        """Normaliza una serie categórica/string/object a string sin nulos de forma vectorizada."""
+        if isinstance(series.dtype, pd.CategoricalDtype) or (
+            pd.api.types.is_string_dtype(series.dtype)
+            and not pd.api.types.is_object_dtype(series.dtype)
+        ):
+            s = series.astype("string")
+        else:
+            try:
+                s = series.astype("string")
+            except (TypeError, ValueError):
+                mask = pd.isna(series)
+                s = series.astype(str).mask(mask, pd.NA).astype("string")
+        return s.fillna(self.missing_token)
+
+    def fit(self, X: pd.DataFrame, y: object = None) -> NativeTreePreprocessor:
+        self.num_cols_ = list(self.num_cols)
+        self.cat_cols_ = list(self.cat_cols)
+        self.categories_: dict[str, list[str]] = {}
+        for col in self.cat_cols_:
+            vals = self._normalize_cat_series(X[col])
+            self.categories_[col] = sorted(vals.unique().tolist())
+        self.feature_names_out_ = np.asarray(
+            self.num_cols_ + self.cat_cols_, dtype=object
+        )
+        return self
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        cols_data: dict[str, object] = {}
+        if self.num_cols_:
+            num_arr = X[self.num_cols_].to_numpy(
+                dtype=np.float32, na_value=np.nan, copy=True
+            )
+            if num_arr.size > 0 and np.isinf(num_arr).any():
+                num_arr[np.isinf(num_arr)] = np.nan
+            for idx, col in enumerate(self.num_cols_):
+                cols_data[col] = num_arr[:, idx]
+
+        for col in self.cat_cols_:
+            vals = self._normalize_cat_series(X[col])
+            cats = self.categories_[col]
+            codes = pd.Index(cats, dtype=vals.dtype).get_indexer(vals)
+            cols_data[col] = pd.Categorical.from_codes(codes, categories=cats)
+
+        return pd.DataFrame(cols_data, index=X.index)
+
+    def get_feature_names_out(self, input_features: object = None) -> np.ndarray:
+        return self.feature_names_out_
+
+
+# Alias de compatibilidad hacia atrás
+XGBPreprocessor = NativeTreePreprocessor
 
 
 def prepare_feature_matrix(
     df_polars: pl.DataFrame,
     exclude_protected: bool,
-    protected_cols: tuple[str, ...] = PROTECTED_COLS,
+    protected_cols: tuple[str, ...] = PROTECTED_MODEL_EXCLUSION_COLS,
 ) -> tuple[pd.DataFrame, list[str], list[str], list[str]]:
     """Prepara X en Polars (operaciones fila a fila, sin fuga) y separa tipos para sklearn."""
     meta_cols = {PRIMARY_KEY, TARGET_COL, "split", "fold"}
@@ -63,18 +200,28 @@ def prepare_feature_matrix(
 
     df_x = df_polars.select(feature_cols)
 
-    # Normalización elemento a elemento (cero data leakage):
-    # - ±inf -> null en flotantes (columna a columna, válido en Polars 1.x y 2.x)
+    # Normalización elemento a elemento (cero data leakage, idempotente con el Pipeline):
+    # - ±inf -> null en flotantes
     # - booleanos -> int8
-    # - nulos en texto/categóricas -> etiqueta explícita "__MISSING__"
-    float_cols = [
-        c for c, dt in df_x.schema.items() if dt in (pl.Float32, pl.Float64)
-    ]
+    # - nulos en texto/categóricas/Enum -> MISSING_CATEGORY_TOKEN
+    float_cols = [c for c, dt in df_x.schema.items() if dt.is_float()]
     bool_cols = [c for c, dt in df_x.schema.items() if dt == pl.Boolean]
     cat_cols = [
-        c for c, dt in df_x.schema.items() if dt in (pl.String, pl.Categorical)
+        c
+        for c, dt in df_x.schema.items()
+        if dt in (pl.String, pl.Categorical) or isinstance(dt, pl.Enum)
     ]
     num_cols = [c for c in feature_cols if c not in cat_cols]
+
+    unsupported = [
+        f"{c}:{df_x.schema[c]}"
+        for c in num_cols
+        if not df_x.schema[c].is_numeric() and df_x.schema[c] != pl.Boolean
+    ]
+    if unsupported:
+        raise TypeError(
+            f"Tipos de columna no soportados en prepare_feature_matrix: {unsupported[:5]}"
+        )
 
     transforms: list[pl.Expr] = []
     for col in float_cols:
@@ -87,7 +234,9 @@ def prepare_feature_matrix(
     for col in bool_cols:
         transforms.append(pl.col(col).cast(pl.Int8).alias(col))
     for col in cat_cols:
-        transforms.append(pl.col(col).cast(pl.String).fill_null("__MISSING__").alias(col))
+        transforms.append(
+            pl.col(col).cast(pl.String).fill_null(MISSING_CATEGORY_TOKEN).alias(col)
+        )
 
     if transforms:
         df_x = df_x.with_columns(transforms)
@@ -107,76 +256,95 @@ def build_preprocessor(
     model_type: ModelType | PreprocessorType,
     num_cols: list[str],
     cat_cols: list[str],
-) -> ColumnTransformer:
-    """Construye el preprocesador que se ajustará estrictamente dentro de cada fold."""
-    transformers: list[tuple[str, object, list[str]]] = []
+) -> ColumnTransformer | NativeTreePreprocessor:
+    """Construye el preprocesador (con sanitización fila a fila y salida float32)."""
+    if model_type in ("lgbm", "tree", "xgb"):
+        return NativeTreePreprocessor(num_cols=num_cols, cat_cols=cat_cols)
 
-    if model_type == "logreg":
-        if num_cols:
-            transformers.append(
-                (
-                    "num",
-                    Pipeline(
-                        steps=[
-                            (
-                                "imputer",
-                                SimpleImputer(
-                                    strategy="median",
-                                    keep_empty_features=True,
-                                ),
-                            ),
-                            ("scaler", StandardScaler()),
-                        ]
-                    ),
-                    num_cols,
-                )
-            )
-        if cat_cols:
-            transformers.append(
-                (
-                    "cat",
-                    OneHotEncoder(handle_unknown="ignore", sparse_output=True),
-                    cat_cols,
-                )
-            )
-    elif model_type in ("lgbm", "tree"):
-        if num_cols:
-            transformers.append(("num", "passthrough", num_cols))
-        if cat_cols:
-            transformers.append(
-                (
-                    "cat",
-                    OrdinalEncoder(
-                        handle_unknown="use_encoded_value",
-                        unknown_value=-1,
-                        encoded_missing_value=-1,
-                    ),
-                    cat_cols,
-                )
-            )
-    else:
+    if model_type != "logreg":
         raise ValueError(f"model_type no soportado: {model_type}")
 
-    return ColumnTransformer(transformers=transformers, remainder="drop")
+    transformers: list[tuple[str, object, list[str]]] = []
+    if num_cols:
+        transformers.append(
+            (
+                "num",
+                Pipeline(
+                    steps=[
+                        ("sanitize", NumericSanitizer(dtype="float32")),
+                        (
+                            "imputer",
+                            SimpleImputer(
+                                strategy="median",
+                                keep_empty_features=True,
+                            ),
+                        ),
+                        ("scaler", StandardScaler()),
+                    ]
+                ),
+                num_cols,
+            )
+        )
+    if cat_cols:
+        transformers.append(
+            (
+                "cat",
+                Pipeline(
+                    steps=[
+                        ("sanitize", CategoricalSanitizer()),
+                        (
+                            "encoder",
+                            OneHotEncoder(
+                                handle_unknown="ignore",
+                                sparse_output=True,
+                                dtype=np.float32,
+                            ),
+                        ),
+                    ]
+                ),
+                cat_cols,
+            )
+        )
+
+    return ColumnTransformer(
+        transformers=transformers,
+        remainder="drop",
+        verbose_feature_names_out=False,
+    )
 
 
 _build_preprocessor = build_preprocessor
 
 
 def join_with_splits(df_data: pl.DataFrame, df_splits: pl.DataFrame) -> pl.DataFrame:
-    """Une de forma segura un dataset con splits.parquet normalizando el tipo de SK_ID_CURR."""
+    """Une de forma estricta 1:1 un dataset completo con splits.parquet."""
     split_errors = validate_splits_dataframe(df_splits)
     if split_errors:
         raise ValueError(
             "splits.parquet no es válido:\n  - " + "\n  - ".join(split_errors)
         )
 
+    if PRIMARY_KEY not in df_data.columns:
+        raise ValueError(f"El dataset no contiene la clave primaria '{PRIMARY_KEY}'.")
+
+    conflicting_cols = [c for c in ("split", "fold") if c in df_data.columns]
+    if conflicting_cols:
+        raise ValueError(
+            f"El dataset ya contiene columnas reservadas de partición: {conflicting_cols}."
+        )
+
+    if df_data[PRIMARY_KEY].null_count() > 0:
+        raise ValueError(f"'{PRIMARY_KEY}' contiene nulos en el dataset de entrada.")
+    if df_data[PRIMARY_KEY].n_unique() != df_data.height:
+        raise ValueError(f"'{PRIMARY_KEY}' contiene duplicados en el dataset de entrada.")
+
     pk_dtype = df_splits.schema[PRIMARY_KEY]
     df_norm = df_data.with_columns(pl.col(PRIMARY_KEY).cast(pk_dtype))
-    joined = df_norm.join(df_splits, on=PRIMARY_KEY, how="inner")
-    if joined.height != df_data.height:
+    joined = df_norm.join(df_splits, on=PRIMARY_KEY, how="inner", validate="1:1")
+    if joined.height != df_data.height or joined.height != df_splits.height:
         raise ValueError(
-            f"Desajuste al cruzar dataset ({df_data.height}) con splits ({joined.height})."
+            f"Desajuste 1:1 al cruzar dataset ({df_data.height} filas) con splits "
+            f"({df_splits.height} filas): resultado inner={joined.height}."
         )
     return joined
 
@@ -186,7 +354,7 @@ def train_baseline_cv(
     df_splits: pl.DataFrame,
     model_type: ModelType = "logreg",
     exclude_protected: bool = False,
-    protected_cols: tuple[str, ...] = PROTECTED_COLS,
+    protected_cols: tuple[str, ...] = PROTECTED_MODEL_EXCLUSION_COLS,
     random_state: int = DEFAULT_RANDOM_STATE,
     n_jobs: int = -1,
 ) -> tuple[pl.DataFrame, dict]:
@@ -206,7 +374,6 @@ def train_baseline_cv(
     y = cv_df[TARGET_COL].to_numpy().astype(np.int8)
     folds = cv_df["fold"].to_numpy()
     unique_folds = sorted(int(f) for f in np.unique(folds))
-    cat_indices = list(range(len(num_cols), len(num_cols) + len(cat_cols)))
 
     oof_preds = np.full(len(y), np.nan, dtype=np.float64)
     fold_metrics: list[dict] = []
@@ -251,11 +418,13 @@ def train_baseline_cv(
                 eval_X=X_va_proc,
                 eval_y=y_va,
                 eval_metric="auc",
-                categorical_feature=cat_indices if cat_indices else "auto",
+                categorical_feature="auto",
                 callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)],
             )
             va_proba = clf.predict_proba(X_va_proc)[:, 1]
-            best_iter = int(clf.best_iteration_) if clf.best_iteration_ else None
+            best_iter = (
+                int(clf.best_iteration_) if clf.best_iteration_ else int(clf.n_estimators)
+            )
 
         oof_preds[va_mask] = va_proba
 
@@ -312,6 +481,62 @@ def train_baseline_cv(
     return oof_df, metrics
 
 
+def format_artifact_path(path: Path, root: Path | None = None) -> str:
+    """Serializa rutas dentro del repositorio como relativas POSIX portables."""
+    resolved_root = (REPO_ROOT if root is None else root).resolve()
+    try:
+        return path.resolve().relative_to(resolved_root).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def upsert_metrics_json(
+    metrics_path: Path,
+    new_experiments: list[dict],
+    metadata: dict | None = None,
+    overwrite: bool = False,
+) -> dict:
+    """Guarda métricas haciendo upsert por (model, variant), salvo overwrite=True."""
+    merged_experiments: list[dict] = []
+    if not overwrite and metrics_path.exists():
+        prev_payload = json.loads(metrics_path.read_text(encoding="utf-8"))
+        if (
+            metadata
+            and metadata.get("input_path")
+            and prev_payload.get("input_path")
+            and prev_payload.get("input_path") != metadata["input_path"]
+        ):
+            logger.warning(
+                "Upsert en %s con input_path distinto (%s -> %s); "
+                "usa --overwrite-metrics si cambiaste de dataset.",
+                metrics_path,
+                prev_payload.get("input_path"),
+                metadata["input_path"],
+            )
+        merged_experiments = list(prev_payload.get("experiments", []))
+
+    index_by_key = {
+        (exp.get("model"), exp.get("variant")): idx
+        for idx, exp in enumerate(merged_experiments)
+    }
+    for exp in new_experiments:
+        key = (exp.get("model"), exp.get("variant"))
+        if key in index_by_key:
+            merged_experiments[index_by_key[key]] = exp
+        else:
+            index_by_key[key] = len(merged_experiments)
+            merged_experiments.append(exp)
+
+    payload: dict = dict(metadata or {})
+    payload["experiments"] = merged_experiments
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
+    metrics_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return payload
+
+
 def run_baseline_experiments(
     train_path: Path = DEFAULT_TRAIN_PATH,
     splits_path: Path = DEFAULT_SPLITS_PATH,
@@ -322,6 +547,7 @@ def run_baseline_experiments(
     metrics_path: Path = DEFAULT_METRICS_PATH,
     random_state: int = DEFAULT_RANDOM_STATE,
     n_jobs: int = -1,
+    overwrite_metrics: bool = False,
 ) -> list[dict]:
     """Ejecuta la batería de experimentos Baseline y guarda OOF + métricas JSON."""
     if not train_path.exists():
@@ -357,8 +583,8 @@ def run_baseline_experiments(
 
             oof_path = oof_dir / f"{oof_prefix}_{model_type}_{label}.parquet"
             oof_df.write_parquet(oof_path, compression="zstd", compression_level=3)
-            metrics["train_path"] = str(train_path)
-            metrics["oof_path"] = str(oof_path)
+            metrics["train_path"] = format_artifact_path(train_path)
+            metrics["oof_path"] = format_artifact_path(oof_path)
             results.append(metrics)
 
             logger.info(
@@ -371,10 +597,10 @@ def run_baseline_experiments(
                 oof_path,
             )
 
-    payload = {"experiments": results}
-    metrics_path.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
+    upsert_metrics_json(
+        metrics_path=metrics_path,
+        new_experiments=results,
+        overwrite=overwrite_metrics,
     )
     logger.info("Métricas guardadas en %s", metrics_path)
     return results
@@ -396,13 +622,18 @@ def parse_args() -> argparse.Namespace:
         "--variant",
         choices=("with_protected", "without_protected", "both"),
         default="both",
-        help="Comparativa ADR-003 con/sin CODE_GENDER y DAYS_BIRTH (por defecto: both).",
+        help="Comparativa ADR-003 con/sin atributos protegidos (PROTECTED_MODEL_EXCLUSION_COLS; por defecto: both).",
     )
     parser.add_argument("--oof-dir", type=Path, default=DEFAULT_OOF_DIR)
     parser.add_argument("--oof-prefix", type=str, default="oof_baseline")
     parser.add_argument("--metrics-path", type=Path, default=DEFAULT_METRICS_PATH)
     parser.add_argument("--random-state", type=int, default=DEFAULT_RANDOM_STATE)
     parser.add_argument("--n-jobs", type=int, default=-1)
+    parser.add_argument(
+        "--overwrite-metrics",
+        action="store_true",
+        help="Sobrescribe por completo baseline_metrics.json en lugar de hacer upsert.",
+    )
     return parser.parse_args()
 
 
@@ -431,6 +662,7 @@ def main() -> None:
         metrics_path=args.metrics_path,
         random_state=args.random_state,
         n_jobs=args.n_jobs,
+        overwrite_metrics=args.overwrite_metrics,
     )
 
 

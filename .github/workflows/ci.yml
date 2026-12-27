@@ -38,7 +38,7 @@ jobs:
       - name: Verify core imports & Python syntax
         run: |
           python -c "import sys, polars, pyarrow, pandas, numpy, sklearn, lightgbm, xgboost, scipy, joblib, shap, dice_ml, fairlearn, streamlit, plotly, matplotlib, seaborn, pytest; print(f'Python {sys.version} - Imports OK')"
-          python -m compileall -q src scripts tests
+          python -m compileall -q src scripts tests app
 
       - name: Run pytest suite
         run: pytest

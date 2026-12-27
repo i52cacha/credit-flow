@@ -53,6 +53,8 @@ Todos los scripts deben leer las tablas base desde `data/interim/*.parquet` (nun
 * Enteros compactos (`int8`, `int16`, `int32`) siempre que el rango lo permita; flags binarios en `int8` (`0`/`1`).
 * Categóricas en `string`/`category` limpias (si se conservan en `rol1`); en `rol2` y `rol3` priorizar agregaciones numéricas (conteos, proporciones, máximos, medias).
 
+> **Nota sobre `data/interim/*.parquet`:** `scripts/convert_csv_to_parquet.py` ya aplica *downcast* automático (`Int64 → Int32` y `Float64 → Float32`) en la ingesta inicial. Sin embargo, operaciones posteriores como agregaciones (`mean`, `sum`, ratios) o `LEFT JOIN` con nulos pueden volver a promocionar columnas a `float64`/`int64`, por lo que siempre debe aplicarse el *downcast* antes de exportar `features_rolX.parquet`.
+
 ### 2.5 Limpieza numérica
 * **Cero valores infinitos:** cualquier `+inf` o `-inf` (habitual al dividir por cero en ratios) debe reemplazarse por `NaN`/`null`.
 * **Cero columnas constantes:** no exportar columnas con un único valor único (varianza cero) o 100 % nulas.
