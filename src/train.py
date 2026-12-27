@@ -25,7 +25,6 @@ Uso desde la raíz del repositorio:
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 from pathlib import Path
 from typing import Literal
@@ -41,16 +40,19 @@ from sklearn.pipeline import Pipeline
 from src.baseline import (
     DEFAULT_OOF_DIR,
     DEFAULT_RANDOM_STATE,
-    PROTECTED_COLS,
+    PreprocessorType,
     build_preprocessor,
+    format_artifact_path,
     join_with_splits,
     prepare_feature_matrix,
+    upsert_metrics_json,
 )
-from src.contracts import PRIMARY_KEY, TARGET_COL
+from src.contracts import PRIMARY_KEY, PROTECTED_MODEL_EXCLUSION_COLS, TARGET_COL
 from src.splits import DEFAULT_SPLITS_PATH
 
 DEFAULT_MASTER_PATH = Path("data/processed/master_table.parquet")
 DEFAULT_MODELS_DIR = Path("models")
+DEFAULT_TAG = "v1"
 TrainModelType = Literal["lgbm", "xgb"]
 
 logger = logging.getLogger(__name__)
@@ -70,6 +72,7 @@ def _build_estimator(
     if model_type == "lgbm":
         params = {
             "objective": "binary",
+            "importance_type": "gain",
             "n_estimators": n_estimators,
             "learning_rate": 0.03,
             "num_leaves": 31,
@@ -92,6 +95,9 @@ def _build_estimator(
             "objective": "binary:logistic",
             "eval_metric": "auc",
             "tree_method": "hist",
+            "enable_categorical": True,
+            "max_cat_to_onehot": 4,
+            "importance_type": "gain",
             "n_estimators": n_estimators,
             "learning_rate": 0.03,
             "max_depth": 6,
@@ -116,10 +122,14 @@ def _extract_feature_importance(
     feature_names: list[str],
     top_k: int = 20,
 ) -> list[dict[str, float | str]]:
-    """Extrae las top_k variables más relevantes respetando el orden de ColumnTransformer."""
-    importances = getattr(clf, "feature_importances_", None)
-    if importances is None or len(importances) != len(feature_names):
+    """Extrae las top_k variables normalizadas (suma=1) respetando el orden del preprocesador."""
+    raw_importances = getattr(clf, "feature_importances_", None)
+    if raw_importances is None or len(raw_importances) != len(feature_names):
         return []
+    importances = np.asarray(raw_importances, dtype=np.float64)
+    total = float(importances.sum())
+    if total > 0.0:
+        importances = importances / total
     order = np.argsort(importances)[::-1][:top_k]
     return [
         {"feature": feature_names[idx], "importance": round(float(importances[idx]), 6)}
@@ -132,7 +142,7 @@ def train_model_cv(
     df_splits: pl.DataFrame,
     model_type: TrainModelType = "lgbm",
     exclude_protected: bool = False,
-    protected_cols: tuple[str, ...] = PROTECTED_COLS,
+    protected_cols: tuple[str, ...] = PROTECTED_MODEL_EXCLUSION_COLS,
     early_stopping_rounds: int = 50,
     fit_final: bool = False,
     evaluate_holdout: bool = False,
@@ -163,7 +173,7 @@ def train_model_cv(
     unique_folds = sorted(int(f) for f in np.unique(folds))
 
     ordered_feature_names = num_cols + cat_cols
-    cat_indices = list(range(len(num_cols), len(ordered_feature_names)))
+    preproc_type: PreprocessorType = "tree"
 
     oof_preds = np.full(len(y_cv), np.nan, dtype=np.float64)
     fold_metrics: list[dict] = []
@@ -176,7 +186,7 @@ def train_model_cv(
         X_tr, y_tr = X_cv.iloc[tr_mask], y_cv[tr_mask]
         X_va, y_va = X_cv.iloc[va_mask], y_cv[va_mask]
 
-        preprocessor = build_preprocessor("tree", num_cols, cat_cols)
+        preprocessor = build_preprocessor(preproc_type, num_cols, cat_cols)
         X_tr_proc = preprocessor.fit_transform(X_tr)
         X_va_proc = preprocessor.transform(X_va)
 
@@ -195,7 +205,7 @@ def train_model_cv(
                 eval_X=X_va_proc,
                 eval_y=y_va,
                 eval_metric="auc",
-                categorical_feature=cat_indices if cat_indices else "auto",
+                categorical_feature="auto",
                 callbacks=[
                     lgb.early_stopping(stopping_rounds=early_stopping_rounds, verbose=False)
                 ],
@@ -240,7 +250,12 @@ def train_model_cv(
     if np.isnan(oof_preds).any():
         raise RuntimeError("Quedaron filas sin predicción OOF tras completar el CV.")
 
-    mean_best_iter = max(20, int(round(float(np.mean(best_iterations)))))
+    configured_n_estimators = int((params_override or {}).get("n_estimators", 2000))
+    floor_iters = 20 if configured_n_estimators >= 20 else 1
+    mean_best_iter = max(
+        floor_iters,
+        min(configured_n_estimators, int(round(float(np.mean(best_iterations))))),
+    )
     variant_name = "without_protected" if exclude_protected else "with_protected"
 
     metrics: dict = {
@@ -277,14 +292,28 @@ def train_model_cv(
     if fit_final:
         # Ajuste sobre el 100 % de split == 'train' usando mean_best_iter del CV
         # (nunca se usa el Hold-out Test para early stopping)
-        final_preprocessor = build_preprocessor("tree", num_cols, cat_cols)
+        final_preprocessor = build_preprocessor(preproc_type, num_cols, cat_cols)
+        excluded_final_keys = {
+            "n_estimators",
+            "num_iterations",
+            "num_boost_round",
+            "early_stopping_rounds",
+            "early_stopping_round",
+            "early_stopping",
+            "n_iter_no_change",
+        }
+        final_overrides = {
+            k: v
+            for k, v in (params_override or {}).items()
+            if k not in excluded_final_keys
+        }
         final_clf = _build_estimator(
             model_type=model_type,
             random_state=random_state,
             n_jobs=n_jobs,
             n_estimators=mean_best_iter,
             early_stopping_rounds=None,
-            params_override=params_override,
+            params_override=final_overrides,
         )
         final_pipeline = Pipeline(
             steps=[
@@ -292,13 +321,9 @@ def train_model_cv(
                 ("model", final_clf),
             ]
         )
-        fit_kwargs = (
-            {"model__categorical_feature": cat_indices}
-            if model_type == "lgbm" and cat_indices
-            else {}
-        )
-        final_pipeline.fit(X_cv, y_cv, **fit_kwargs)
+        final_pipeline.fit(X_cv, y_cv)
         metrics["final_n_estimators"] = mean_best_iter
+        metrics["feature_importance_type"] = str(getattr(final_clf, "importance_type", "gain"))
         metrics["feature_importance_top20"] = _extract_feature_importance(
             final_clf, ordered_feature_names, top_k=20
         )
@@ -341,7 +366,7 @@ def train_model_cv(
 def run_training_experiments(
     input_path: Path = DEFAULT_MASTER_PATH,
     splits_path: Path = DEFAULT_SPLITS_PATH,
-    tag: str = "master_v1",
+    tag: str = DEFAULT_TAG,
     models: tuple[TrainModelType, ...] = ("lgbm",),
     variants: tuple[bool, ...] = (False, True),
     oof_dir: Path = DEFAULT_OOF_DIR,
@@ -349,8 +374,10 @@ def run_training_experiments(
     fit_final: bool = False,
     evaluate_holdout: bool = False,
     early_stopping_rounds: int = 50,
+    params_by_model: dict[str, dict] | None = None,
     random_state: int = DEFAULT_RANDOM_STATE,
     n_jobs: int = -1,
+    overwrite_metrics: bool = False,
 ) -> list[dict]:
     """Ejecuta entrenamiento CV (y artefactos opcionales) y guarda OOF, .joblib y métricas."""
     if not input_path.exists():
@@ -369,6 +396,8 @@ def run_training_experiments(
     oof_dir.mkdir(parents=True, exist_ok=True)
     models_dir.mkdir(parents=True, exist_ok=True)
 
+    rel_input_path = format_artifact_path(input_path)
+
     results: list[dict] = []
     for model_type in models:
         for exclude_protected in variants:
@@ -380,6 +409,7 @@ def run_training_experiments(
                 label,
             )
 
+            model_params = (params_by_model or {}).get(model_type)
             oof_df, metrics, final_pipeline, holdout_df = train_model_cv(
                 df_data=df_data,
                 df_splits=df_splits,
@@ -388,6 +418,7 @@ def run_training_experiments(
                 early_stopping_rounds=early_stopping_rounds,
                 fit_final=fit_final,
                 evaluate_holdout=evaluate_holdout,
+                params_override=model_params,
                 random_state=random_state,
                 n_jobs=n_jobs,
             )
@@ -395,19 +426,19 @@ def run_training_experiments(
             oof_path = oof_dir / f"oof_{tag}_{model_type}_{label}.parquet"
             oof_df.write_parquet(oof_path, compression="zstd", compression_level=3)
             metrics["tag"] = tag
-            metrics["input_path"] = str(input_path)
-            metrics["oof_path"] = str(oof_path)
+            metrics["input_path"] = rel_input_path
+            metrics["oof_path"] = format_artifact_path(oof_path)
 
             if final_pipeline is not None:
                 model_path = models_dir / f"{tag}_{model_type}_{label}.joblib"
                 joblib.dump(final_pipeline, model_path, compress=3)
-                metrics["model_path"] = str(model_path)
+                metrics["model_path"] = format_artifact_path(model_path)
                 logger.info("Pipeline final guardado en %s", model_path)
 
             if holdout_df is not None:
                 holdout_path = oof_dir / f"holdout_{tag}_{model_type}_{label}.parquet"
                 holdout_df.write_parquet(holdout_path, compression="zstd", compression_level=3)
-                metrics["holdout_path"] = str(holdout_path)
+                metrics["holdout_path"] = format_artifact_path(holdout_path)
 
             results.append(metrics)
             logger.info(
@@ -421,10 +452,11 @@ def run_training_experiments(
             )
 
     metrics_path = models_dir / f"{tag}_metrics.json"
-    payload = {"tag": tag, "input_path": str(input_path), "experiments": results}
-    metrics_path.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
+    upsert_metrics_json(
+        metrics_path=metrics_path,
+        new_experiments=results,
+        metadata={"tag": tag, "input_path": rel_input_path},
+        overwrite=overwrite_metrics,
     )
     logger.info("Métricas guardadas en %s", metrics_path)
     return results
@@ -436,7 +468,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--input", type=Path, default=DEFAULT_MASTER_PATH)
     parser.add_argument("--splits-path", type=Path, default=DEFAULT_SPLITS_PATH)
-    parser.add_argument("--tag", type=str, default="master_v1")
+    parser.add_argument("--tag", type=str, default=DEFAULT_TAG)
     parser.add_argument(
         "--model",
         choices=("lgbm", "xgb", "all"),
@@ -447,7 +479,7 @@ def parse_args() -> argparse.Namespace:
         "--variant",
         choices=("with_protected", "without_protected", "both"),
         default="both",
-        help="Comparativa ADR-003 con/sin atributos protegidos (por defecto: both).",
+        help="Comparativa ADR-003 con/sin atributos protegidos (PROTECTED_MODEL_EXCLUSION_COLS; por defecto: both).",
     )
     parser.add_argument("--oof-dir", type=Path, default=DEFAULT_OOF_DIR)
     parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
@@ -464,6 +496,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--early-stopping-rounds", type=int, default=50)
     parser.add_argument("--random-state", type=int, default=DEFAULT_RANDOM_STATE)
     parser.add_argument("--n-jobs", type=int, default=-1)
+    parser.add_argument(
+        "--overwrite-metrics",
+        action="store_true",
+        help="Sobrescribe por completo {tag}_metrics.json en lugar de hacer upsert.",
+    )
     return parser.parse_args()
 
 
@@ -495,6 +532,7 @@ def main() -> None:
         early_stopping_rounds=args.early_stopping_rounds,
         random_state=args.random_state,
         n_jobs=args.n_jobs,
+        overwrite_metrics=args.overwrite_metrics,
     )
 
 

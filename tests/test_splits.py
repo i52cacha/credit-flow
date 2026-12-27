@@ -11,6 +11,7 @@ import pytest
 from src.contracts import EXPECTED_TRAIN_ROWS, PRIMARY_KEY, TARGET_COL
 from src.splits import (
     DEFAULT_SPLITS_PATH,
+    DEFAULT_TEST_SIZE,
     DEFAULT_TRAIN_PATH,
     TEST_FOLD_VALUE,
     build_splits_file,
@@ -118,7 +119,7 @@ def test_build_splits_file_end_to_end_parquet(tmp_path: Path) -> None:
 
 
 def test_build_splits_file_handles_int64_primary_key(tmp_path: Path) -> None:
-    """Reproduce el esquema real de application_train.parquet (SK_ID_CURR en Int64)."""
+    """Verifica normalización segura cuando SK_ID_CURR llega en Int64."""
     df_int64 = _make_synthetic_target_df(500).with_columns(
         pl.col(PRIMARY_KEY).cast(pl.Int64)
     )
@@ -145,6 +146,33 @@ def test_build_splits_file_raises_when_input_missing(tmp_path: Path) -> None:
         )
 
 
+def test_validate_splits_detects_bad_test_proportion_and_unbalanced_folds() -> None:
+    df = _make_synthetic_target_df(200)
+    splits_df = create_splits_dataframe(df, test_size=0.20, n_splits=5, random_state=42)
+
+    # 1. Proporción de test fuera de tolerancia (40 % en vez de 20 %)
+    bad_prop = create_splits_dataframe(df, test_size=0.40, n_splits=5, random_state=42)
+    errors_prop = validate_splits_dataframe(
+        bad_prop, expected_rows=200, expected_test_size=0.20, test_size_tol=0.01
+    )
+    assert any("Proporción de test fuera de tolerancia" in e for e in errors_prop)
+
+    # 2. Folds de train desbalanceados (mover 10 filas del fold 0 al fold 1)
+    fold0_ids = (
+        splits_df.filter((pl.col("split") == "train") & (pl.col("fold") == 0))[PRIMARY_KEY]
+        .head(10)
+        .to_list()
+    )
+    unbalanced = splits_df.with_columns(
+        pl.when(pl.col(PRIMARY_KEY).is_in(fold0_ids))
+        .then(pl.lit(1, dtype=pl.Int8))
+        .otherwise(pl.col("fold"))
+        .alias("fold")
+    )
+    errors_bal = validate_splits_dataframe(unbalanced, expected_rows=200, max_fold_size_diff=1)
+    assert any("Tamaños desbalanceados entre folds" in e for e in errors_bal)
+
+
 @pytest.mark.skipif(
     not DEFAULT_SPLITS_PATH.exists(),
     reason="data/processed/splits.parquet aún no generado en local",
@@ -161,5 +189,6 @@ def test_real_splits_parquet_matches_adr001() -> None:
         target_df=target_df,
         expected_rows=EXPECTED_TRAIN_ROWS,
         max_rate_diff=0.005,
+        expected_test_size=DEFAULT_TEST_SIZE,
     )
     assert errors == []

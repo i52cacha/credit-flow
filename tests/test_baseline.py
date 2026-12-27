@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import polars as pl
 import pytest
 
+from src import baseline as baseline_mod
 from src.baseline import (
-    PROTECTED_COLS,
+    NativeTreePreprocessor,
+    build_preprocessor,
+    format_artifact_path,
+    join_with_splits,
+    parse_args,
     prepare_feature_matrix,
     run_baseline_experiments,
     train_baseline_cv,
 )
-from src.contracts import PRIMARY_KEY, TARGET_COL
+from src.contracts import PRIMARY_KEY, PROTECTED_MODEL_EXCLUSION_COLS, TARGET_COL
 from src.splits import create_splits_dataframe
 
 
@@ -54,6 +61,7 @@ def _make_synthetic_dataset(n_rows: int = 400) -> tuple[pl.DataFrame, pl.DataFra
             "NAME_CONTRACT_TYPE": pl.Series(contract.tolist(), dtype=pl.String),
             "APP_MACRO_SECTOR": pl.Series(macro_sector.tolist(), dtype=pl.Categorical),
             "FLAG_OWN_CAR_BOOL": pl.Series(has_car, dtype=pl.Boolean),
+            "APP_DAYS_EMPLOYED_PERC": pl.Series((-500.0 / days_birth).astype(np.float32), dtype=pl.Float32),
         }
     )
     df_splits = create_splits_dataframe(df_train, test_size=0.20, n_splits=5, random_state=42)
@@ -76,13 +84,14 @@ def test_prepare_feature_matrix_excludes_protected_and_sanitizes_values() -> Non
         assert meta not in X_with.columns
         assert meta not in X_without.columns
 
-    # ADR-003: exclusión exacta de atributos protegidos
+    # ADR-003: exclusión exacta de atributos protegidos presentes en el dataset
+    expected_protected = [c for c in PROTECTED_MODEL_EXCLUSION_COLS if c in df_train.columns]
     assert dropped_with == []
-    assert set(dropped_without) == set(PROTECTED_COLS)
-    for col in PROTECTED_COLS:
+    assert set(dropped_without) == set(expected_protected)
+    for col in expected_protected:
         assert col in X_with.columns
         assert col not in X_without.columns
-    assert X_without.shape[1] == X_with.shape[1] - len(PROTECTED_COLS)
+    assert X_without.shape[1] == X_with.shape[1] - len(expected_protected)
 
     # ±inf -> NaN, booleanos -> numéricos, String/Categorical nulos -> "__MISSING__"
     for col in num_with:
@@ -167,8 +176,9 @@ def test_train_baseline_cv_schema_probabilities_and_metrics(
     assert 0.0 < metrics["oof_brier_score"] < 0.25
 
     if exclude_protected:
+        expected_protected = [c for c in PROTECTED_MODEL_EXCLUSION_COLS if c in df_train.columns]
         assert metrics["variant"] == "without_protected"
-        assert set(metrics["dropped_protected_cols"]) == set(PROTECTED_COLS)
+        assert set(metrics["dropped_protected_cols"]) == set(expected_protected)
     else:
         assert metrics["variant"] == "with_protected"
         assert metrics["dropped_protected_cols"] == []
@@ -176,7 +186,7 @@ def test_train_baseline_cv_schema_probabilities_and_metrics(
 
 @pytest.mark.parametrize("model_type", ["logreg", "lgbm"])
 def test_train_baseline_cv_handles_int64_primary_key(model_type: str) -> None:
-    """Reproduce el esquema real de application_train.parquet (SK_ID_CURR en Int64)."""
+    """Verifica normalización segura cuando SK_ID_CURR llega en Int64."""
     df_train, df_splits = _make_synthetic_dataset(300)
     df_train_int64 = df_train.with_columns(pl.col(PRIMARY_KEY).cast(pl.Int64))
 
@@ -257,3 +267,215 @@ def test_run_baseline_experiments_raises_when_files_missing(tmp_path: Path) -> N
             train_path=train_path,
             splits_path=tmp_path / "missing_splits.parquet",
         )
+
+
+def test_join_with_splits_rejects_partial_duplicates_and_reserved_cols() -> None:
+    df_train, df_splits = _make_synthetic_dataset(100)
+
+    with pytest.raises(ValueError, match="Desajuste 1:1"):
+        join_with_splits(df_train.head(80), df_splits)
+
+    df_dup = pl.concat([df_train, df_train.head(1)])
+    with pytest.raises(ValueError, match="duplicados"):
+        join_with_splits(df_dup, df_splits)
+
+    df_reserved = df_train.with_columns(pl.lit("train").alias("split"))
+    with pytest.raises(ValueError, match="columnas reservadas"):
+        join_with_splits(df_reserved, df_splits)
+
+
+def test_build_preprocessor_tree_keeps_float32_and_feature_names() -> None:
+    """Verifica que tree/lgbm usa NativeTreePreprocessor con float32, category nativo y nombres limpios."""
+    df_train, df_splits = _make_synthetic_dataset(100)
+    joined = df_train.join(df_splits, on=PRIMARY_KEY, how="inner")
+    X_pd, num_cols, cat_cols, _ = prepare_feature_matrix(joined, exclude_protected=False)
+
+    preprocessor = build_preprocessor("tree", num_cols, cat_cols)
+    X_proc = preprocessor.fit_transform(X_pd)
+
+    assert isinstance(preprocessor, NativeTreePreprocessor)
+    assert isinstance(X_proc, pd.DataFrame)
+    assert X_proc.shape == (len(X_pd), len(num_cols) + len(cat_cols))
+    assert list(X_proc.columns) == num_cols + cat_cols
+    assert list(preprocessor.get_feature_names_out()) == num_cols + cat_cols
+    for col in num_cols:
+        assert X_proc[col].dtype == np.float32
+    for col in cat_cols:
+        assert isinstance(X_proc[col].dtype, pd.CategoricalDtype)
+
+
+def test_prepare_feature_matrix_supports_polars_enum_and_rejects_bad_dtypes() -> None:
+    """Verifica soporte de pl.Enum en categóricas y rechazo explícito de tipos no numéricos (M6)."""
+    enum_dtype = pl.Enum(["A", "B"])
+    df = pl.DataFrame(
+        {
+            PRIMARY_KEY: pl.Series([1, 2, 3], dtype=pl.Int32),
+            TARGET_COL: pl.Series([0, 1, 0], dtype=pl.Int8),
+            "APP_ENUM_COL": pl.Series(["A", None, "B"], dtype=enum_dtype),
+            "APP_NUM": pl.Series([1.0, 2.0, 3.0], dtype=pl.Float32),
+        }
+    )
+    X_pd, num_cols, cat_cols, _ = prepare_feature_matrix(df, exclude_protected=False)
+    assert "APP_ENUM_COL" in cat_cols
+    assert "APP_NUM" in num_cols
+    assert X_pd["APP_ENUM_COL"].tolist() == ["A", "__MISSING__", "B"]
+
+    df_bad = df.with_columns(pl.Series("APP_DATE", [1, 2, 3]).cast(pl.Date))
+    with pytest.raises(TypeError, match="no soportados"):
+        prepare_feature_matrix(df_bad, exclude_protected=False)
+
+
+def test_build_preprocessor_xgb_outputs_float32_and_categorical_dtypes() -> None:
+    """Verifica que XGBPreprocessor mantiene float32, category nativo y mapea desconocidas a NaN (A1)."""
+    df_train, df_splits = _make_synthetic_dataset(100)
+    joined = df_train.join(df_splits, on=PRIMARY_KEY, how="inner")
+    X_pd, num_cols, cat_cols, _ = prepare_feature_matrix(joined, exclude_protected=False)
+
+    preprocessor = build_preprocessor("xgb", num_cols, cat_cols)
+    X_tr = preprocessor.fit_transform(X_pd.iloc[:80])
+
+    assert isinstance(X_tr, pd.DataFrame)
+    assert list(X_tr.columns) == num_cols + cat_cols
+    assert list(preprocessor.get_feature_names_out()) == num_cols + cat_cols
+    for col in num_cols:
+        assert X_tr[col].dtype == np.float32
+        assert not np.isinf(X_tr[col].to_numpy()).any()
+    for col in cat_cols:
+        assert isinstance(X_tr[col].dtype, pd.CategoricalDtype)
+
+    # Categoría no vista en inferencia -> NaN sin romper el dtype Categorical
+    X_inf = X_pd.iloc[80:].copy()
+    X_inf.iloc[0, X_inf.columns.get_loc("NAME_CONTRACT_TYPE")] = "UNSEEN_XGB_CAT"
+    X_inf_proc = preprocessor.transform(X_inf)
+    assert pd.isna(X_inf_proc.iloc[0]["NAME_CONTRACT_TYPE"])
+
+
+def test_run_baseline_experiments_upserts_and_overwrites_metrics(tmp_path: Path) -> None:
+    """Ejecuciones parciales hacen upsert por (model, variant); overwrite_metrics=True reinicia el JSON (A4)."""
+    df_train, df_splits = _make_synthetic_dataset(300)
+    train_path = tmp_path / "application_train.parquet"
+    splits_path = tmp_path / "splits.parquet"
+    oof_dir = tmp_path / "processed"
+    metrics_path = tmp_path / "models" / "baseline_metrics.json"
+
+    df_train.write_parquet(train_path, compression="zstd")
+    df_splits.write_parquet(splits_path, compression="zstd")
+
+    run_baseline_experiments(
+        train_path=train_path,
+        splits_path=splits_path,
+        models=("logreg",),
+        variants=(False, True),
+        oof_dir=oof_dir,
+        metrics_path=metrics_path,
+        n_jobs=1,
+    )
+    run_baseline_experiments(
+        train_path=train_path,
+        splits_path=splits_path,
+        models=("lgbm",),
+        variants=(False, True),
+        oof_dir=oof_dir,
+        metrics_path=metrics_path,
+        n_jobs=1,
+    )
+
+    saved = json.loads(metrics_path.read_text(encoding="utf-8"))
+    keys = {(e["model"], e["variant"]) for e in saved["experiments"]}
+    assert keys == {
+        ("logreg", "with_protected"),
+        ("logreg", "without_protected"),
+        ("lgbm", "with_protected"),
+        ("lgbm", "without_protected"),
+    }
+
+    run_baseline_experiments(
+        train_path=train_path,
+        splits_path=splits_path,
+        models=("logreg",),
+        variants=(False,),
+        oof_dir=oof_dir,
+        metrics_path=metrics_path,
+        overwrite_metrics=True,
+        n_jobs=1,
+    )
+    overwritten = json.loads(metrics_path.read_text(encoding="utf-8"))
+    assert len(overwritten["experiments"]) == 1
+    assert overwritten["experiments"][0]["model"] == "logreg"
+
+
+def test_format_artifact_path_relativizes_paths_inside_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_dir = tmp_path / "repo"
+    inside_file = repo_dir / "data" / "processed" / "oof_test.parquet"
+    outside_file = tmp_path / "external" / "oof_test.parquet"
+
+    monkeypatch.setattr(baseline_mod, "REPO_ROOT", repo_dir)
+
+    assert format_artifact_path(inside_file) == "data/processed/oof_test.parquet"
+    assert format_artifact_path(outside_file) == outside_file.as_posix()
+
+
+def test_run_baseline_experiments_serializes_relative_posix_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    df_train, df_splits = _make_synthetic_dataset(200)
+    train_path = tmp_path / "data" / "interim" / "application_train.parquet"
+    splits_path = tmp_path / "data" / "processed" / "splits.parquet"
+    oof_dir = tmp_path / "data" / "processed"
+    metrics_path = tmp_path / "models" / "baseline_metrics.json"
+    train_path.parent.mkdir(parents=True, exist_ok=True)
+    splits_path.parent.mkdir(parents=True, exist_ok=True)
+
+    df_train.write_parquet(train_path, compression="zstd")
+    df_splits.write_parquet(splits_path, compression="zstd")
+    monkeypatch.setattr(baseline_mod, "REPO_ROOT", tmp_path)
+
+    run_baseline_experiments(
+        train_path=train_path,
+        splits_path=splits_path,
+        models=("logreg",),
+        variants=(False,),
+        oof_dir=oof_dir,
+        metrics_path=metrics_path,
+        n_jobs=1,
+    )
+
+    saved = json.loads(metrics_path.read_text(encoding="utf-8"))
+    exp = saved["experiments"][0]
+    assert exp["train_path"] == "data/interim/application_train.parquet"
+    assert exp["oof_path"] == "data/processed/oof_baseline_logreg_with_protected.parquet"
+
+
+@pytest.mark.parametrize("model_type", ["logreg", "lgbm"])
+def test_train_baseline_cv_handles_numeric_only_and_all_nan_column(model_type: str) -> None:
+    """Pipeline sin columnas categóricas y con una columna 100 % NaN no debe fallar."""
+    df_train, df_splits = _make_synthetic_dataset(300)
+    df_num_only = df_train.drop(
+        ["CODE_GENDER", "NAME_CONTRACT_TYPE", "APP_MACRO_SECTOR"]
+    ).with_columns(pl.lit(None, dtype=pl.Float32).alias("APP_ALL_NAN"))
+
+    oof_df, metrics = train_baseline_cv(
+        df_num_only,
+        df_splits,
+        model_type=model_type,
+        exclude_protected=False,
+        n_jobs=1,
+    )
+    assert oof_df["y_pred_proba"].null_count() == 0
+    assert metrics["oof_roc_auc"] > 0.65
+
+
+def test_parse_args_accepts_cli_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["baseline", "--model", "all", "--variant", "without_protected", "--overwrite-metrics"],
+    )
+    args = parse_args()
+    assert args.model == "all"
+    assert args.variant == "without_protected"
+    assert args.overwrite_metrics is True

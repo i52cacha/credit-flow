@@ -95,6 +95,9 @@ def validate_splits_dataframe(
     expected_rows: int | None = None,
     n_splits: int = DEFAULT_N_SPLITS,
     max_rate_diff: float = 0.02,
+    expected_test_size: float | None = None,
+    test_size_tol: float = 0.01,
+    max_fold_size_diff: int | None = 1,
 ) -> list[str]:
     """Valida integridad, no solapamiento y estratificación del archivo de splits."""
     errors: list[str] = []
@@ -131,13 +134,31 @@ def validate_splits_dataframe(
         )
 
     expected_train_folds = set(range(n_splits))
-    train_folds = set(
-        splits_df.filter(pl.col("split") == "train")["fold"].drop_nulls().unique().to_list()
-    )
+    train_only = splits_df.filter(pl.col("split") == "train")
+    train_folds = set(train_only["fold"].drop_nulls().unique().to_list())
     if train_folds != expected_train_folds:
         errors.append(
             f"Los folds de train deben ser {expected_train_folds}; encontrado: {train_folds}."
         )
+    elif max_fold_size_diff is not None and train_only.height > 0:
+        fold_counts = (
+            train_only.group_by("fold").agg(pl.len().alias("n"))["n"].to_list()
+        )
+        if fold_counts and (max(fold_counts) - min(fold_counts)) > max_fold_size_diff:
+            errors.append(
+                f"Tamaños desbalanceados entre folds de train: min={min(fold_counts)}, "
+                f"max={max(fold_counts)} (diferencia máxima permitida: {max_fold_size_diff})."
+            )
+
+    if expected_test_size is not None and splits_df.height > 0:
+        actual_test_size = (
+            splits_df.filter(pl.col("split") == "test").height / splits_df.height
+        )
+        if abs(actual_test_size - expected_test_size) > test_size_tol:
+            errors.append(
+                f"Proporción de test fuera de tolerancia: {actual_test_size:.4f} "
+                f"(esperado: {expected_test_size:.4f} ± {test_size_tol:.4f})."
+            )
 
     if target_df is not None:
         if PRIMARY_KEY not in target_df.columns or TARGET_COL not in target_df.columns:
@@ -221,6 +242,7 @@ def build_splits_file(
         expected_rows=expected_rows,
         n_splits=n_splits,
         max_rate_diff=max_rate_diff,
+        expected_test_size=test_size,
     )
     if errors:
         raise ValueError("Falló la validación de splits:\n  - " + "\n  - ".join(errors))

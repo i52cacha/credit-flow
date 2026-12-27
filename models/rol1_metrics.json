@@ -213,10 +213,11 @@
       "exclude_protected": true,
       "dropped_protected_cols": [
         "CODE_GENDER",
-        "DAYS_BIRTH"
+        "DAYS_BIRTH",
+        "APP_DAYS_EMPLOYED_PERC"
       ],
       "n_train_cv_rows": 246008,
-      "n_features": 139,
+      "n_features": 138,
       "num_cols": [
         "CNT_CHILDREN",
         "AMT_INCOME_TOTAL",
@@ -322,7 +323,6 @@
         "AMT_REQ_CREDIT_BUREAU_QRT",
         "AMT_REQ_CREDIT_BUREAU_YEAR",
         "APP_DAYS_EMPLOYED_ANOM",
-        "APP_DAYS_EMPLOYED_PERC",
         "APP_INCOME_CREDIT_PERC",
         "APP_INCOME_PER_PERSON",
         "APP_ANNUITY_INCOME_PERC",
@@ -361,52 +361,52 @@
         "APP_MACRO_SECTOR"
       ],
       "n_folds": 5,
-      "mean_best_iteration": 609,
-      "oof_roc_auc": 0.76755,
-      "oof_pr_auc": 0.25296,
-      "oof_brier_score": 0.06733,
-      "mean_fold_roc_auc": 0.76756,
-      "std_fold_roc_auc": 0.00135,
+      "mean_best_iteration": 564,
+      "oof_roc_auc": 0.76698,
+      "oof_pr_auc": 0.25162,
+      "oof_brier_score": 0.06738,
+      "mean_fold_roc_auc": 0.767,
+      "std_fold_roc_auc": 0.00142,
       "folds": [
         {
           "fold": 0,
           "n_val": 49202,
-          "best_iteration": 621,
-          "roc_auc": 0.76793,
-          "pr_auc": 0.2506,
-          "brier_score": 0.0674
+          "best_iteration": 657,
+          "roc_auc": 0.76767,
+          "pr_auc": 0.25133,
+          "brier_score": 0.06734
         },
         {
           "fold": 1,
           "n_val": 49202,
-          "best_iteration": 632,
-          "roc_auc": 0.76591,
-          "pr_auc": 0.24784,
-          "brier_score": 0.06759
+          "best_iteration": 626,
+          "roc_auc": 0.76609,
+          "pr_auc": 0.2448,
+          "brier_score": 0.06768
         },
         {
           "fold": 2,
           "n_val": 49202,
-          "best_iteration": 498,
-          "roc_auc": 0.76832,
-          "pr_auc": 0.25867,
-          "brier_score": 0.06711
+          "best_iteration": 470,
+          "roc_auc": 0.76805,
+          "pr_auc": 0.2578,
+          "brier_score": 0.06713
         },
         {
           "fold": 3,
           "n_val": 49201,
-          "best_iteration": 601,
-          "roc_auc": 0.76949,
-          "pr_auc": 0.26066,
-          "brier_score": 0.06697
+          "best_iteration": 461,
+          "roc_auc": 0.76851,
+          "pr_auc": 0.25736,
+          "brier_score": 0.06714
         },
         {
           "fold": 4,
           "n_val": 49201,
-          "best_iteration": 693,
-          "roc_auc": 0.76616,
-          "pr_auc": 0.2492,
-          "brier_score": 0.06759
+          "best_iteration": 605,
+          "roc_auc": 0.76467,
+          "pr_auc": 0.24885,
+          "brier_score": 0.06763
         }
       ],
       "tag": "rol1",

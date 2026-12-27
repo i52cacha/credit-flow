@@ -39,6 +39,148 @@ PROTECTED_AUDIT_COLS: tuple[str, ...] = (
     "APP_AGE_YEARS",
 )
 
+# Columnas derivadas que permiten reconstruir atributos protegidos (p. ej. DAYS_BIRTH)
+PROTECTED_DERIVED_COLS: tuple[str, ...] = (
+    "APP_DAYS_EMPLOYED_PERC",
+)
+
+# Fuente única de verdad para exclusión en entrenamiento (--variant without_protected)
+PROTECTED_MODEL_EXCLUSION_COLS: tuple[str, ...] = (
+    PROTECTED_AUDIT_COLS + PROTECTED_DERIVED_COLS
+)
+
+# Metadatos mínimos obligatorios en features_rol1.parquet para auditar Fairness (T14)
+REQUIRED_AUDIT_COLS_ROL1: tuple[str, ...] = (
+    "CODE_GENDER",
+    "DAYS_BIRTH",
+)
+
+# 120 columnas predictoras crudas permitidas sin prefijo en features_rol1.parquet
+RAW_APPLICATION_TRAIN_COLS: frozenset[str] = frozenset(
+    {
+        "NAME_CONTRACT_TYPE",
+        "CODE_GENDER",
+        "FLAG_OWN_CAR",
+        "FLAG_OWN_REALTY",
+        "CNT_CHILDREN",
+        "AMT_INCOME_TOTAL",
+        "AMT_CREDIT",
+        "AMT_ANNUITY",
+        "AMT_GOODS_PRICE",
+        "NAME_TYPE_SUITE",
+        "NAME_INCOME_TYPE",
+        "NAME_EDUCATION_TYPE",
+        "NAME_FAMILY_STATUS",
+        "NAME_HOUSING_TYPE",
+        "REGION_POPULATION_RELATIVE",
+        "DAYS_BIRTH",
+        "DAYS_EMPLOYED",
+        "DAYS_REGISTRATION",
+        "DAYS_ID_PUBLISH",
+        "OWN_CAR_AGE",
+        "FLAG_MOBIL",
+        "FLAG_EMP_PHONE",
+        "FLAG_WORK_PHONE",
+        "FLAG_CONT_MOBILE",
+        "FLAG_PHONE",
+        "FLAG_EMAIL",
+        "OCCUPATION_TYPE",
+        "CNT_FAM_MEMBERS",
+        "REGION_RATING_CLIENT",
+        "REGION_RATING_CLIENT_W_CITY",
+        "WEEKDAY_APPR_PROCESS_START",
+        "HOUR_APPR_PROCESS_START",
+        "REG_REGION_NOT_LIVE_REGION",
+        "REG_REGION_NOT_WORK_REGION",
+        "LIVE_REGION_NOT_WORK_REGION",
+        "REG_CITY_NOT_LIVE_CITY",
+        "REG_CITY_NOT_WORK_CITY",
+        "LIVE_CITY_NOT_WORK_CITY",
+        "ORGANIZATION_TYPE",
+        "EXT_SOURCE_1",
+        "EXT_SOURCE_2",
+        "EXT_SOURCE_3",
+        "APARTMENTS_AVG",
+        "BASEMENTAREA_AVG",
+        "YEARS_BEGINEXPLUATATION_AVG",
+        "YEARS_BUILD_AVG",
+        "COMMONAREA_AVG",
+        "ELEVATORS_AVG",
+        "ENTRANCES_AVG",
+        "FLOORSMAX_AVG",
+        "FLOORSMIN_AVG",
+        "LANDAREA_AVG",
+        "LIVINGAPARTMENTS_AVG",
+        "LIVINGAREA_AVG",
+        "NONLIVINGAPARTMENTS_AVG",
+        "NONLIVINGAREA_AVG",
+        "APARTMENTS_MODE",
+        "BASEMENTAREA_MODE",
+        "YEARS_BEGINEXPLUATATION_MODE",
+        "YEARS_BUILD_MODE",
+        "COMMONAREA_MODE",
+        "ELEVATORS_MODE",
+        "ENTRANCES_MODE",
+        "FLOORSMAX_MODE",
+        "FLOORSMIN_MODE",
+        "LANDAREA_MODE",
+        "LIVINGAPARTMENTS_MODE",
+        "LIVINGAREA_MODE",
+        "NONLIVINGAPARTMENTS_MODE",
+        "NONLIVINGAREA_MODE",
+        "APARTMENTS_MEDI",
+        "BASEMENTAREA_MEDI",
+        "YEARS_BEGINEXPLUATATION_MEDI",
+        "YEARS_BUILD_MEDI",
+        "COMMONAREA_MEDI",
+        "ELEVATORS_MEDI",
+        "ENTRANCES_MEDI",
+        "FLOORSMAX_MEDI",
+        "FLOORSMIN_MEDI",
+        "LANDAREA_MEDI",
+        "LIVINGAPARTMENTS_MEDI",
+        "LIVINGAREA_MEDI",
+        "NONLIVINGAPARTMENTS_MEDI",
+        "NONLIVINGAREA_MEDI",
+        "FONDKAPREMONT_MODE",
+        "HOUSETYPE_MODE",
+        "TOTALAREA_MODE",
+        "WALLSMATERIAL_MODE",
+        "EMERGENCYSTATE_MODE",
+        "OBS_30_CNT_SOCIAL_CIRCLE",
+        "DEF_30_CNT_SOCIAL_CIRCLE",
+        "OBS_60_CNT_SOCIAL_CIRCLE",
+        "DEF_60_CNT_SOCIAL_CIRCLE",
+        "DAYS_LAST_PHONE_CHANGE",
+        "FLAG_DOCUMENT_2",
+        "FLAG_DOCUMENT_3",
+        "FLAG_DOCUMENT_4",
+        "FLAG_DOCUMENT_5",
+        "FLAG_DOCUMENT_6",
+        "FLAG_DOCUMENT_7",
+        "FLAG_DOCUMENT_8",
+        "FLAG_DOCUMENT_9",
+        "FLAG_DOCUMENT_10",
+        "FLAG_DOCUMENT_11",
+        "FLAG_DOCUMENT_12",
+        "FLAG_DOCUMENT_13",
+        "FLAG_DOCUMENT_14",
+        "FLAG_DOCUMENT_15",
+        "FLAG_DOCUMENT_16",
+        "FLAG_DOCUMENT_17",
+        "FLAG_DOCUMENT_18",
+        "FLAG_DOCUMENT_19",
+        "FLAG_DOCUMENT_20",
+        "FLAG_DOCUMENT_21",
+        "AMT_REQ_CREDIT_BUREAU_HOUR",
+        "AMT_REQ_CREDIT_BUREAU_DAY",
+        "AMT_REQ_CREDIT_BUREAU_WEEK",
+        "AMT_REQ_CREDIT_BUREAU_MON",
+        "AMT_REQ_CREDIT_BUREAU_QRT",
+        "AMT_REQ_CREDIT_BUREAU_YEAR",
+    }
+)
+
 DICE_ACTIONABLE_COLS: tuple[str, ...] = (
     "AMT_CREDIT",
     "AMT_ANNUITY",
@@ -91,6 +233,43 @@ ROLE_CONTRACTS: dict[str, RoleContract] = {
 }
 
 
+def float_byte_width(dtype: object) -> int | None:
+    """Devuelve el ancho en bytes si dtype es flotante (NumPy, nullable pandas o PyArrow)."""
+    if not pd.api.types.is_float_dtype(dtype):
+        return None
+    if isinstance(dtype, pd.ArrowDtype):
+        return dtype.pyarrow_dtype.bit_width // 8
+    numpy_dtype = getattr(dtype, "numpy_dtype", dtype)
+    return np.dtype(numpy_dtype).itemsize
+
+
+# Alias interno de compatibilidad
+_float_byte_width = float_byte_width
+
+
+def is_supported_feature_series(series: pd.Series) -> bool:
+    """Comprueba que la serie tenga un dtype compatible con Parquet y el motor ML."""
+    dtype = series.dtype
+    if (
+        pd.api.types.is_bool_dtype(dtype)
+        or pd.api.types.is_integer_dtype(dtype)
+        or pd.api.types.is_float_dtype(dtype)
+    ):
+        return True
+    if isinstance(dtype, pd.CategoricalDtype):
+        return all(isinstance(v, str) for v in dtype.categories)
+    if isinstance(dtype, pd.StringDtype):
+        return True
+    if isinstance(dtype, pd.ArrowDtype):
+        return bool(
+            pd.api.types.is_string_dtype(dtype)
+            and not pd.api.types.is_object_dtype(dtype)
+        )
+    if pd.api.types.is_object_dtype(dtype):
+        return pd.api.types.infer_dtype(series, skipna=True) in ("string", "empty")
+    return False
+
+
 def validate_role_dataframe(
     df: pd.DataFrame,
     role: str,
@@ -100,11 +279,22 @@ def validate_role_dataframe(
     contract = ROLE_CONTRACTS[role]
     errors: list[str] = []
 
+    # 0. Columnas duplicadas (retorno temprano para evitar que df[col] devuelva un DataFrame)
+    if df.columns.duplicated().any():
+        dups = df.columns[df.columns.duplicated()].tolist()
+        errors.append(f"[{role}] Columnas duplicadas: {dups[:5]}")
+        return errors
+
     # 1. Clave primaria
     if PRIMARY_KEY not in df.columns:
         errors.append(f"[{role}] Falta la columna clave '{PRIMARY_KEY}'.")
         return errors
 
+    pk_dtype = df[PRIMARY_KEY].dtype
+    if not pd.api.types.is_integer_dtype(pk_dtype) or pd.api.types.is_bool_dtype(pk_dtype):
+        errors.append(
+            f"[{role}] '{PRIMARY_KEY}' debe ser de tipo entero (recibido: {pk_dtype})."
+        )
     if df[PRIMARY_KEY].isna().any():
         errors.append(f"[{role}] '{PRIMARY_KEY}' contiene valores nulos.")
     if not df[PRIMARY_KEY].is_unique:
@@ -121,7 +311,7 @@ def validate_role_dataframe(
             f"[{role}] Supera el máximo de {EXPECTED_TRAIN_ROWS} filas ({len(df)})."
         )
     if valid_ids is not None:
-        orphan_ids = set(df[PRIMARY_KEY]) - set(valid_ids)
+        orphan_ids = set(df[PRIMARY_KEY].dropna().tolist()) - set(valid_ids)
         if orphan_ids:
             errors.append(
                 f"[{role}] Contiene {len(orphan_ids)} SK_ID_CURR inexistentes en train."
@@ -131,16 +321,22 @@ def validate_role_dataframe(
     if contract.allow_target:
         if TARGET_COL not in df.columns:
             errors.append(f"[{role}] Falta la columna '{TARGET_COL}'.")
-        elif not set(df[TARGET_COL].dropna().unique()).issubset({0, 1}):
-            errors.append(f"[{role}] '{TARGET_COL}' tiene valores fuera de {{0, 1}}.")
+        else:
+            target_dtype = df[TARGET_COL].dtype
+            if not pd.api.types.is_integer_dtype(target_dtype) or pd.api.types.is_bool_dtype(
+                target_dtype
+            ):
+                errors.append(
+                    f"[{role}] '{TARGET_COL}' debe ser entero binario (recibido: {target_dtype})."
+                )
+            if df[TARGET_COL].isna().any():
+                errors.append(f"[{role}] '{TARGET_COL}' contiene valores nulos.")
+            if not set(df[TARGET_COL].dropna().unique().tolist()).issubset({0, 1}):
+                errors.append(f"[{role}] '{TARGET_COL}' tiene valores fuera de {{0, 1}}.")
     elif TARGET_COL in df.columns:
         errors.append(f"[{role}] Prohibido incluir '{TARGET_COL}' en este fichero.")
 
     # 4. Convención de nombres y prefijos
-    if df.columns.duplicated().any():
-        dups = df.columns[df.columns.duplicated()].tolist()
-        errors.append(f"[{role}] Columnas duplicadas: {dups[:5]}")
-
     feature_cols = [c for c in df.columns if c not in (PRIMARY_KEY, TARGET_COL)]
     bad_names = [c for c in feature_cols if not VALID_COL_REGEX.match(str(c))]
     if bad_names:
@@ -148,40 +344,81 @@ def validate_role_dataframe(
             f"[{role}] Nombres no conformes a UPPER_SNAKE_CASE ASCII: {bad_names[:5]}"
         )
 
-    if not contract.allow_raw_app_cols:
+    if contract.allow_raw_app_cols:
+        bad_prefix = [
+            c
+            for c in feature_cols
+            if not c.startswith(contract.allowed_prefixes)
+            and c not in RAW_APPLICATION_TRAIN_COLS
+        ]
+    else:
         bad_prefix = [
             c for c in feature_cols if not c.startswith(contract.allowed_prefixes)
         ]
-        if bad_prefix:
-            errors.append(
-                f"[{role}] Columnas sin prefijo permitido "
-                f"{contract.allowed_prefixes}: {bad_prefix[:5]}"
-            )
+    if bad_prefix:
+        errors.append(
+            f"[{role}] Columnas sin prefijo permitido "
+            f"{contract.allowed_prefixes}: {bad_prefix[:5]}"
+        )
 
-    # 5. Infinitos, tipos float64 y columnas constantes
-    num_df = df[feature_cols].select_dtypes(include=[np.number])
-    inf_cols = [c for c in num_df.columns if np.isinf(num_df[c].to_numpy()).any()]
+    # 5. Tipos soportados, infinitos, flotantes > max_float_bytes (float64) y constantes
+    unsupported_col_names = {
+        c for c in feature_cols if not is_supported_feature_series(df[c])
+    }
+    if unsupported_col_names:
+        unsupported_desc = [
+            f"{c}:{df[c].dtype}" for c in feature_cols if c in unsupported_col_names
+        ]
+        errors.append(
+            f"[{role}] Columnas con tipos no soportados por el motor ML: "
+            f"{unsupported_desc[:5]}"
+        )
+
+    supported_feature_cols = [
+        c for c in feature_cols if c not in unsupported_col_names
+    ]
+
+    float_cols = [
+        c for c in supported_feature_cols if pd.api.types.is_float_dtype(df[c].dtype)
+    ]
+    inf_cols = [
+        c
+        for c in float_cols
+        if np.isinf(df[c].to_numpy(dtype=np.float64, na_value=np.nan)).any()
+    ]
     if inf_cols:
         errors.append(f"[{role}] Columnas con valores ±inf: {inf_cols[:5]}")
 
-    float64_cols = [
-        c for c in feature_cols if df[c].dtype == np.float64
+    oversized_float_cols = [
+        c
+        for c in float_cols
+        if (float_byte_width(df[c].dtype) or 0) > contract.max_float_bytes
     ]
-    if float64_cols:
+    if oversized_float_cols:
         errors.append(
-            f"[{role}] Columnas en float64 (convertir a float32): {float64_cols[:5]}"
+            f"[{role}] Columnas en float64 (> {contract.max_float_bytes} bytes; "
+            f"convertir a float32): {oversized_float_cols[:5]}"
         )
 
-    const_cols = [c for c in feature_cols if df[c].nunique(dropna=True) <= 1]
+    const_cols = [
+        c for c in supported_feature_cols if df[c].nunique(dropna=True) <= 1
+    ]
     if const_cols:
         errors.append(f"[{role}] Columnas constantes (sin varianza): {const_cols[:5]}")
 
-    # 6. Regla específica centinela 365243 en rol1
-    if role == "rol1" and "DAYS_EMPLOYED" in df.columns:
-        if (df["DAYS_EMPLOYED"] == SENTINEL_DAYS_EMPLOYED).any():
+    # 6. Reglas específicas de rol1 (centinela 365243 y metadatos Fairness ADR-003)
+    if role == "rol1":
+        missing_audit = [c for c in REQUIRED_AUDIT_COLS_ROL1 if c not in df.columns]
+        if missing_audit:
             errors.append(
-                f"[{role}] Quedan registros con centinela DAYS_EMPLOYED == "
-                f"{SENTINEL_DAYS_EMPLOYED}."
+                f"[{role}] Faltan columnas obligatorias para auditoría Fairness (ADR-003): "
+                f"{missing_audit}"
             )
+        if "DAYS_EMPLOYED" in df.columns:
+            if df["DAYS_EMPLOYED"].eq(SENTINEL_DAYS_EMPLOYED).fillna(False).any():
+                errors.append(
+                    f"[{role}] Quedan registros con centinela DAYS_EMPLOYED == "
+                    f"{SENTINEL_DAYS_EMPLOYED}."
+                )
 
     return errors

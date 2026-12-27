@@ -31,6 +31,8 @@ def _make_rol1() -> pd.DataFrame:
                 ["Finanzas", "Industria", "Otros", "Finanzas", "Industria"]
             ),
             "PREV_CNT_APPLICATIONS": np.array([1, 2, 0, 3, 1], dtype=np.int16),
+            "CODE_GENDER": pd.Series(["F", "M", "F", "F", "M"], dtype="object"),
+            "DAYS_BIRTH": np.array([-12000, -15000, -18000, -11000, -16000], dtype=np.int32),
         }
     )
 
@@ -132,7 +134,7 @@ def test_build_master_table_end_to_end_parquet(
 
     assert out.exists()
     reloaded = pd.read_parquet(out)
-    assert reloaded.shape == master.shape == (5, 11)
+    assert reloaded.shape == master.shape == (5, 13)
     assert reloaded.select_dtypes(include=["float64"]).empty
 
 
@@ -144,6 +146,74 @@ def test_build_master_table_raises_when_files_missing(tmp_path: Path) -> None:
             rol3_path=tmp_path / "missing3.parquet",
             output_path=tmp_path / "master.parquet",
         )
+
+
+def test_merge_handles_int64_primary_key_in_satellite_roles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preserva el dtype int32 de rol1 aunque rol2 o rol3 lleguen con SK_ID_CURR en int64."""
+    monkeypatch.setattr(contracts, "EXPECTED_TRAIN_ROWS", 5)
+    df1 = _make_rol1()
+    df2 = _make_rol2()
+    df3 = _make_rol3()
+    df2[PRIMARY_KEY] = df2[PRIMARY_KEY].astype(np.int64)
+    df3[PRIMARY_KEY] = df3[PRIMARY_KEY].astype(np.int64)
+
+    master = merge_role_dataframes(df1, df2, df3)
+    assert len(master) == 5
+    assert master[PRIMARY_KEY].dtype == np.int32
+    assert master["BUR_CNT_LOANS"].notna().sum() == 4
+    assert master["POS_MONTHS_COUNT"].notna().sum() == 3
+
+
+def test_merge_handles_nullable_dtypes_and_bool_satellite_columns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preserva dtypes nullables (Int32/Float32/boolean) y evita promoción de bool a object en LEFT JOIN."""
+    monkeypatch.setattr(contracts, "EXPECTED_TRAIN_ROWS", 5)
+    df1 = _make_rol1()
+    df2 = _make_rol2()
+    df3 = _make_rol3()
+
+    df2["BUR_HAS_OVERDUE"] = np.array([True, False, True, False], dtype=bool)
+    df2["BUR_CNT_NULLABLE"] = pd.Series([1, pd.NA, 3, 2], dtype="Int32")
+    df3["INS_RATIO_NULLABLE"] = pd.Series([0.1, pd.NA, 0.5], dtype="Float32")
+    df3["POS_FLAG_NULLABLE"] = pd.Series([True, pd.NA, False], dtype="boolean")
+
+    master = merge_role_dataframes(df1, df2, df3)
+
+    assert str(master["BUR_HAS_OVERDUE"].dtype) == "boolean"
+    assert pd.isna(master.loc[master[PRIMARY_KEY] == 100_005, "BUR_HAS_OVERDUE"].iloc[0])
+    assert str(master["BUR_CNT_NULLABLE"].dtype) == "Int32"
+    assert str(master["INS_RATIO_NULLABLE"].dtype) == "Float32"
+    assert str(master["POS_FLAG_NULLABLE"].dtype) == "boolean"
+    assert validate_master_dataframe(master, expected_rows=5) == []
+
+    # Verificar round-trip limpio a Parquet
+    out_path = tmp_path / "master_nullable.parquet"
+    master.to_parquet(out_path, index=False, compression="zstd")
+    reloaded = pd.read_parquet(out_path)
+    assert validate_master_dataframe(reloaded, expected_rows=5) == []
+
+
+def test_validate_master_dataframe_detects_nullable_float64_nullable_inf_and_unsupported_dtypes() -> None:
+    bad_master = pd.DataFrame(
+        {
+            PRIMARY_KEY: np.array([100_001, 100_002, 100_003], dtype=np.int32),
+            TARGET_COL: np.array([0, 1, 0], dtype=np.int8),
+            "BUR_NULLABLE_F64": pd.Series([1.0, pd.NA, 2.5], dtype="Float64"),
+            "INS_NULLABLE_INF": pd.Series([0.5, pd.NA, np.inf], dtype="Float32"),
+            "POS_BAD_DATE": pd.to_datetime(["2026-01-01", "2026-01-02", "2026-01-03"]),
+            "CC_BOOL_OBJ": pd.Series([True, False, np.nan], dtype="object"),
+        }
+    )
+
+    errors = validate_master_dataframe(bad_master, expected_rows=3)
+    assert any("float64" in e and "BUR_NULLABLE_F64" in e for e in errors)
+    assert any("±inf" in e and "INS_NULLABLE_INF" in e for e in errors)
+    assert any("tipos no soportados" in e and "POS_BAD_DATE" in e for e in errors)
+    assert any("tipos no soportados" in e and "CC_BOOL_OBJ" in e for e in errors)
 
 
 @pytest.mark.skipif(
