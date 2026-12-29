@@ -81,6 +81,38 @@ def test_create_splits_preserves_stratification() -> None:
     assert errors == []
 
 
+def test_create_splits_validates_inputs_and_integer_dtypes() -> None:
+    df = _make_synthetic_target_df(100)
+
+    with pytest.raises(ValueError, match="Faltan columnas"):
+        create_splits_dataframe(df.drop(TARGET_COL))
+
+    with pytest.raises(ValueError, match="test_size"):
+        create_splits_dataframe(df, test_size=1.0)
+
+    with pytest.raises(ValueError, match="n_splits"):
+        create_splits_dataframe(df, n_splits=1)
+
+    with pytest.raises(ValueError, match="tipo entero"):
+        create_splits_dataframe(df.with_columns(pl.col(PRIMARY_KEY).cast(pl.Float32)))
+
+    with pytest.raises(ValueError, match="entero binario"):
+        create_splits_dataframe(df.with_columns(pl.col(TARGET_COL).cast(pl.Float32)))
+
+    df_dup = pl.concat([df, df.head(1)])
+    with pytest.raises(ValueError, match="duplicados"):
+        create_splits_dataframe(df_dup)
+
+    df_bad_target = df.with_columns(
+        pl.when(pl.col(PRIMARY_KEY) == 100_000)
+        .then(pl.lit(2, dtype=pl.Int8))
+        .otherwise(pl.col(TARGET_COL))
+        .alias(TARGET_COL)
+    )
+    with pytest.raises(ValueError, match="binario"):
+        create_splits_dataframe(df_bad_target)
+
+
 def test_validate_splits_detects_corrupted_test_fold_and_duplicates() -> None:
     df = _make_synthetic_target_df(200)
     splits_df = create_splits_dataframe(df, test_size=0.20, n_splits=5, random_state=42)
@@ -97,6 +129,32 @@ def test_validate_splits_detects_corrupted_test_fold_and_duplicates() -> None:
     errors = validate_splits_dataframe(corrupted, expected_rows=200, n_splits=5)
     assert any("duplicados" in e for e in errors)
     assert any("fold=-1" in e for e in errors)
+
+
+def test_validate_splits_dynamic_n_splits_and_integer_dtypes() -> None:
+    df = _make_synthetic_target_df(300)
+    splits_3 = create_splits_dataframe(df, test_size=0.20, n_splits=3, random_state=42)
+
+    assert validate_splits_dataframe(splits_3, target_df=df, n_splits=None) == []
+
+    # Folds no contiguos {0, 1, 5} deben fallar con n_splits=None
+    gapped = splits_3.with_columns(
+        pl.when(pl.col("fold") == 2)
+        .then(pl.lit(5, dtype=pl.Int8))
+        .otherwise(pl.col("fold"))
+        .alias("fold")
+    )
+    errors_gap = validate_splits_dataframe(gapped, n_splits=None)
+    assert any("contiguos" in e for e in errors_gap)
+
+    # Clave primaria o fold no enteros deben fallar
+    bad_dtypes = splits_3.with_columns(
+        pl.col(PRIMARY_KEY).cast(pl.Float32),
+        pl.col("fold").cast(pl.Float32),
+    )
+    errors_dtype = validate_splits_dataframe(bad_dtypes, n_splits=None)
+    assert any(PRIMARY_KEY in e and "entero" in e for e in errors_dtype)
+    assert any("'fold'" in e and "entero" in e for e in errors_dtype)
 
 
 def test_build_splits_file_end_to_end_parquet(tmp_path: Path) -> None:

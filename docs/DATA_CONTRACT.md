@@ -73,7 +73,9 @@ Todos los scripts deben leer las tablas base desde `data/interim/*.parquet` (nun
    * `bureau_balance`: `MONTHS_BALANCE <= 0`
    * `installments_payments`: `DAYS_INSTALMENT <= 0`
    * `POS_CASH_balance` y `credit_card_balance`: `MONTHS_BALANCE <= 0`
-5. **Atributos sensibles (EU AI Act):** Columnas como `CODE_GENDER` o edad (`DAYS_BIRTH`) se documentan y se utilizan en la auditoría de equidad (**Rol 3 / Fase 2**); cualquier decisión de exclusión o mitigación se gestiona de forma centralizada en el pipeline de modelado, no borrando silenciosamente metadatos necesarios para auditar *Fairness*.
+5. **Atributos sensibles (metadatos para auditoría EU AI Act):**
+   * Columnas como `CODE_GENDER` y `DAYS_BIRTH` (`REQUIRED_AUDIT_COLS_ROL1` en `src/contracts.py`) deben conservarse siempre en `features_rol1.parquet` para no perder los metadatos necesarios en la auditoría *Fairness* de **Rol 3 (`T14`)**.
+   * La política sobre qué atributos sensibles o posibles *proxies* excluir o mitigar durante el entrenamiento queda pendiente del cierre de **ADR-003** junto al equipo y **Rol 3 (`T14`)** (el pipeline de modelado soporta su exclusión configurable sin alterar los Parquet de Fase 1).
 
 ---
 
@@ -109,8 +111,12 @@ df.write_parquet(
 import numpy as np
 import pandas as pd
 
-float_cols = df.select_dtypes(include=["float64", "float32"]).columns
-df[float_cols] = df[float_cols].replace([np.inf, -np.inf], np.nan).astype("float32")
+# include=["floating"] cubre tanto float64/float32 NumPy como Float64/Float32 nullables
+float_cols = df.select_dtypes(include=["floating"]).columns
+for col in float_cols:
+    arr = df[col].to_numpy(dtype=np.float32, na_value=np.nan, copy=True)
+    arr[np.isinf(arr)] = np.nan
+    df[col] = arr
 
 df.to_parquet(
     "data/processed/features_rol2.parquet",

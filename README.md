@@ -35,23 +35,23 @@ credit-flow/
 │   ├── 05_rol1_calibracion_y_costes.ipynb       # Rol 1 — Calibración y matriz en € (T09, T12)
 │   ├── 06_rol2_shap_y_dice.ipynb                # Rol 2 — SHAP y contrafactuales DiCE (T13)
 │   ├── 07_rol3_auditoria_fairness.ipynb         # Rol 3 — Auditoría Fairness EU AI Act (T14)
-│   └── 08_rol4_tuning_y_evaluacion_final.ipynb  # Rol 4 — Tuning, hold-out y demo (T11, T15)
+│   └── 08_rol4_tuning_y_evaluacion_final.ipynb  # Rol 4 — Tuning, hold-out y exportación muestra data/demo/ (T11, T15)
 ├── scripts/                            # Utilidades CLI puntuales (ingesta y conversión)
 │   └── convert_csv_to_parquet.py       # Conversión única CSV -> Parquet (Polars)
 ├── src/                                # Módulos importables del pipeline
-│   ├── baseline.py                     # Modelo Baseline CV sin leakage (LogReg y LightGBM) (T02 / ADR-003)
+│   ├── baseline.py                     # Modelo Baseline CV sin leakage (LogReg y LightGBM) (T02 / ADR-001)
 │   ├── contracts.py                    # Contrato de columnas y validadores de esquema
 │   ├── merge_master.py                 # Ensamblaje del Tablón Maestro (307.511 filas)
 │   ├── splits.py                       # Partición determinista Hold-out 20% + StratifiedKFold(5) (CV 5-fold)
 │   ├── train.py                        # Entrenamiento LightGBM / XGBoost y .joblib
 │   └── ...                             # Calibración, costes (€), XAI y fairness
 ├── tests/                              # Suite pytest (contratos, integridad, anti-leakage)
-│   ├── test_baseline.py                # Anti-leakage de hold-out y atributos protegidos, comparativa ADR-003 del baseline
+│   ├── test_baseline.py                # Anti-leakage de hold-out, exclusión opcional de sensibles y tests del baseline
 │   ├── test_contracts.py               # Validación de contratos por rol
 │   ├── test_convert_csv_to_parquet.py  # Conversión streaming CSV -> Parquet y downcast Int32/Float32
 │   ├── test_merge_master.py            # Validación del ensamblaje y downcast float32
 │   ├── test_splits.py                  # Determinismo, no solapamiento y estratificación (ADR-001)
-│   └── test_train.py                   # Anti-leakage, .joblib e inferencia (LGBM/XGB)
+│   └── test_train.py                   # Anti-leakage, .joblib, compatibilidad de interfaz e inferencia (LGBM/XGB)
 ├── .gitignore
 ├── pytest.ini
 ├── README.md
@@ -142,18 +142,14 @@ Cada integrante trabaja en paralelo sobre sus tablas y exporta su entrega en `da
 
 ## Resultados experimentales (CV 5-Fold OOF)
 
-Métricas evaluadas exclusivamente sobre `split == "train"` (246.008 filas; Hold-out Test 20 % aislado conforme a ADR-001). Consulta el detalle por fold, deltas y cobertura de tests en [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
+Métricas evaluadas exclusivamente sobre `split == "train"` (246.008 filas; Hold-out Test 20 % aislado conforme a ADR-001; política de atributos sensibles `ADR-003` pendiente de consenso con Rol 3). Consulta el detalle por fold, deltas y cobertura de tests en [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
 
-| Experimento | Dataset | Modelo | Variante (ADR-003) | OOF ROC-AUC | OOF PR-AUC | OOF Brier |
-| :--- | :--- | :---: | :--- | :---: | :---: | :---: |
-| `T02` Baseline | `application_train` (120 vars) | `logreg` | `with_protected` | 0.74410 | 0.21850 | 0.06890 |
-| `T02` Baseline | `application_train` (118 vars) | `logreg` | `without_protected` | 0.74208 | 0.21720 | 0.06898 |
-| `T02` Baseline | `application_train` (120 vars) | `lgbm` | `with_protected` | 0.75575 | 0.23792 | 0.06805 |
-| `T02` Baseline | `application_train` (118 vars) | `lgbm` | `without_protected` | 0.75251 | 0.23318 | 0.06827 |
-| Control `raw_control` | `application_train` (120 vars) | `lgbm` | `with_protected` | 0.75821 | 0.24038 | 0.06793 |
-| Control `raw_control` | `application_train` (118 vars) | `lgbm` | `without_protected` | 0.75404 | 0.23621 | 0.06815 |
-| Benchmark `rol1` | `features_rol1` (141 vars) | `lgbm` | `with_protected` | **0.77065** | **0.25592** | **0.06716** |
-| Benchmark `rol1` | `features_rol1` (138 vars) | `lgbm` | `without_protected` | **0.76698** | **0.25162** | **0.06738** |
+| Experimento | Dataset | Modelo | OOF ROC-AUC | OOF PR-AUC | OOF Brier |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `T02` Baseline | `application_train` (120 vars) | `logreg` | 0.74410 | 0.21850 | 0.06890 |
+| `T02` Baseline | `application_train` (120 vars) | `lgbm` | 0.75575 | 0.23792 | 0.06805 |
+| Control `raw_control` | `application_train` (120 vars) | `lgbm` | 0.75821 | 0.24038 | 0.06793 |
+| Benchmark `rol1` | `features_rol1` (141 vars) | `lgbm` | **0.77065** | **0.25592** | **0.06716** |
 
 ---
 
@@ -201,14 +197,14 @@ pytest
 # 1. Partición determinista Hold-out 20 % + StratifiedKFold(5) (ADR-001)
 python -m src.splits
 
-# 2. Baseline T02 sobre application_train crudo (LogReg y LightGBM, con/sin protegidas)
-python -m src.baseline --model all --variant both
+# 2. Baseline T02 sobre application_train crudo (LogReg y LightGBM)
+python -m src.baseline --model all
 
 # 3. Ensamblaje del Tablón Maestro (cuando existan features_rol1/2/3.parquet)
 python -m src.merge_master
 
 # 4. Entrenamiento LightGBM / XGBoost (ejemplo sobre master_table.parquet en T08)
-python -m src.train --input data/processed/master_table.parquet --tag v1 --model all --variant both --fit-final
+python -m src.train --input data/processed/master_table.parquet --tag v1 --model all --fit-final
 
 # 5. Lanzar la aplicación Streamlit
 streamlit run app/streamlit_app.py

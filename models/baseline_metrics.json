@@ -1,10 +1,17 @@
 {
+  "input_path": "data/interim/application_train.parquet",
   "experiments": [
     {
       "model": "logreg",
       "variant": "with_protected",
       "exclude_protected": false,
       "dropped_protected_cols": [],
+      "random_state": 42,
+      "params": {
+        "alpha": 1.0,
+        "max_iter": 1000,
+        "random_state": 42
+      },
       "n_train_cv_rows": 246008,
       "n_features": 120,
       "n_folds": 5,
@@ -54,66 +61,24 @@
       "oof_path": "data/processed/oof_baseline_logreg_with_protected.parquet"
     },
     {
-      "model": "logreg",
-      "variant": "without_protected",
-      "exclude_protected": true,
-      "dropped_protected_cols": [
-        "CODE_GENDER",
-        "DAYS_BIRTH"
-      ],
-      "n_train_cv_rows": 246008,
-      "n_features": 118,
-      "n_folds": 5,
-      "oof_roc_auc": 0.74208,
-      "oof_pr_auc": 0.2172,
-      "oof_brier_score": 0.06898,
-      "mean_fold_roc_auc": 0.74209,
-      "std_fold_roc_auc": 0.0029,
-      "folds": [
-        {
-          "fold": 0,
-          "n_val": 49202,
-          "roc_auc": 0.7414,
-          "pr_auc": 0.21541,
-          "brier_score": 0.06902
-        },
-        {
-          "fold": 1,
-          "n_val": 49202,
-          "roc_auc": 0.74021,
-          "pr_auc": 0.21094,
-          "brier_score": 0.06933
-        },
-        {
-          "fold": 2,
-          "n_val": 49202,
-          "roc_auc": 0.74782,
-          "pr_auc": 0.22428,
-          "brier_score": 0.0686
-        },
-        {
-          "fold": 3,
-          "n_val": 49201,
-          "roc_auc": 0.74019,
-          "pr_auc": 0.21902,
-          "brier_score": 0.06893
-        },
-        {
-          "fold": 4,
-          "n_val": 49201,
-          "roc_auc": 0.74082,
-          "pr_auc": 0.21894,
-          "brier_score": 0.06899
-        }
-      ],
-      "train_path": "data/interim/application_train.parquet",
-      "oof_path": "data/processed/oof_baseline_logreg_without_protected.parquet"
-    },
-    {
       "model": "lgbm",
       "variant": "with_protected",
       "exclude_protected": false,
       "dropped_protected_cols": [],
+      "random_state": 42,
+      "params": {
+        "n_estimators": 1000,
+        "learning_rate": 0.05,
+        "num_leaves": 31,
+        "subsample_for_bin": 200000,
+        "colsample_bytree": 0.8,
+        "subsample": 0.8,
+        "subsample_freq": 1,
+        "force_col_wise": true,
+        "early_stopping_rounds": 50,
+        "eval_metric": "auc",
+        "random_state": 42
+      },
       "n_train_cv_rows": 246008,
       "n_features": 120,
       "n_folds": 5,
@@ -164,69 +129,9 @@
           "best_iteration": 261
         }
       ],
+      "mean_best_iteration": 258,
       "train_path": "data/interim/application_train.parquet",
       "oof_path": "data/processed/oof_baseline_lgbm_with_protected.parquet"
-    },
-    {
-      "model": "lgbm",
-      "variant": "without_protected",
-      "exclude_protected": true,
-      "dropped_protected_cols": [
-        "CODE_GENDER",
-        "DAYS_BIRTH"
-      ],
-      "n_train_cv_rows": 246008,
-      "n_features": 118,
-      "n_folds": 5,
-      "oof_roc_auc": 0.75251,
-      "oof_pr_auc": 0.23318,
-      "oof_brier_score": 0.06827,
-      "mean_fold_roc_auc": 0.75256,
-      "std_fold_roc_auc": 0.00234,
-      "folds": [
-        {
-          "fold": 0,
-          "n_val": 49202,
-          "roc_auc": 0.75136,
-          "pr_auc": 0.23481,
-          "brier_score": 0.06821,
-          "best_iteration": 299
-        },
-        {
-          "fold": 1,
-          "n_val": 49202,
-          "roc_auc": 0.7525,
-          "pr_auc": 0.22836,
-          "brier_score": 0.06847,
-          "best_iteration": 249
-        },
-        {
-          "fold": 2,
-          "n_val": 49202,
-          "roc_auc": 0.75545,
-          "pr_auc": 0.23888,
-          "brier_score": 0.06801,
-          "best_iteration": 209
-        },
-        {
-          "fold": 3,
-          "n_val": 49201,
-          "roc_auc": 0.75458,
-          "pr_auc": 0.2388,
-          "brier_score": 0.06804,
-          "best_iteration": 188
-        },
-        {
-          "fold": 4,
-          "n_val": 49201,
-          "roc_auc": 0.74889,
-          "pr_auc": 0.22755,
-          "brier_score": 0.06861,
-          "best_iteration": 174
-        }
-      ],
-      "train_path": "data/interim/application_train.parquet",
-      "oof_path": "data/processed/oof_baseline_lgbm_without_protected.parquet"
     }
   ]
 }

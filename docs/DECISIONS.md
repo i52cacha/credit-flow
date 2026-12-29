@@ -3,10 +3,10 @@
 Este documento recoge las decisiones técnicas y metodológicas clave acordadas por el equipo. Cada punto comienza en estado **Pendiente** para su cierre en reunión y pasa a **Aprobada** una vez consensuado e implementado.
 
 | ID | Decisión | Fase | Estado |
-| :--- | :--- | :---: | :---: |
+| :--- | :--- | :---: | :--- |
 | **ADR-001** | Estrategia de partición sobre `application_train` (Hold-out 20 % + CV 5-Fold) | T01 / Fase 1 | Aprobada |
 | **ADR-002** | Libertad de motor de procesamiento en Fase 1 (Polars / pandas) bajo contrato | T01 / Fase 1 | Aprobada |
-| **ADR-003** | Política de atributos protegidos y derivadas (`PROTECTED_AUDIT_COLS` / `PROTECTED_MODEL_EXCLUSION_COLS`) | T01 / Fase 2 | Aprobada |
+| **ADR-003** | Política de atributos protegidos y derivadas (`REQUIRED_AUDIT_COLS_ROL1` y exclusión en entrenamiento) | T01 / Fase 2 | Pendiente (Propuesta) |
 
 ---
 
@@ -42,15 +42,21 @@ Este documento recoge las decisiones técnicas y metodológicas clave acordadas 
 
 ---
 
-## ADR-003 — Política sobre atributos protegidos y derivadas (`PROTECTED_AUDIT_COLS` y `PROTECTED_MODEL_EXCLUSION_COLS`)
+## ADR-003 — Política sobre atributos protegidos y derivadas
 
-* **Estado:** Aprobada (implementada en `src/contracts.py`, `src/baseline.py` y `src/train.py`)
-* **Contexto:** Bajo criterios éticos y el marco regulatorio del **EU AI Act** para scoring crediticio (sistema de alto riesgo), debemos definir explícitamente cómo tratar atributos sensibles como el sexo (`CODE_GENDER`) y la edad (`DAYS_BIRTH` y su derivada `APP_AGE_YEARS`) tanto en entrenamiento como en auditoría de sesgo (`T14`), evitando además fugas matemáticas que permitan reconstruir un atributo protegido a partir de ratios derivados (p. ej., `APP_DAYS_EMPLOYED_PERC = DAYS_EMPLOYED / DAYS_BIRTH`).
+* **Estado:** Pendiente (Propuesta abierta a consenso en reunión con Rol 3 y Rol 2; sin exclusiones ni *proxies* fijados en el código)
+* **Contexto:** Bajo criterios éticos y el marco regulatorio del **EU AI Act** para scoring crediticio (sistema de alto riesgo), debemos acordar con **Rol 3 (`T14`)** y **Rol 2 (`T13`)** cómo tratar atributos sensibles como el sexo (`CODE_GENDER`) y la edad (`DAYS_BIRTH`) tanto en entrenamiento como en auditoría de sesgo, incluyendo si conviene identificar y excluir variables derivadas o *proxies* (p. ej., ratios o variables de empleo/edad) tras auditar el Tablón Maestro.
 * **Invariante común a ambas opciones:**
-  * `PROTECTED_AUDIT_COLS` (`CODE_GENDER`, `DAYS_BIRTH`, `APP_AGE_YEARS`) **se conservan siempre en `features_rol1.parquet`** (con `CODE_GENDER` y `DAYS_BIRTH` exigidos obligatoriamente por contrato en `REQUIRED_AUDIT_COLS_ROL1`) como metadatos necesarios para ejecutar la auditoría *Fairness* en `T14`.
-  * La exclusión en entrenamiento se centraliza exclusivamente en `PROTECTED_MODEL_EXCLUSION_COLS = PROTECTED_AUDIT_COLS + PROTECTED_DERIVED_COLS` en `src/contracts.py`, incorporando `APP_DAYS_EMPLOYED_PERC` (y cualquier futuro ratio derivado de atributos protegidos) para que la ablación `without_protected` sea metodológicamente limpia.
-* **Opciones evaluadas:**
-  - [ ] **Opción A (Exclusión directa + auditoría de proxies):** Excluir `PROTECTED_MODEL_EXCLUSION_COLS` de `X_train`, usando `PROTECTED_AUDIT_COLS` exclusivamente en `T14` para auditar sesgo indirecto (*proxy discrimination*).
-  - [x] **Opción B (Experimento comparativo para el tribunal):** Entrenar dos variantes controladas sobre el mismo `splits.parquet` —**con** (`with_protected`) y **sin** (`without_protected`) `PROTECTED_MODEL_EXCLUSION_COLS`— para cuantificar ante el tribunal el *trade-off* real entre rendimiento predictivo / impacto en € y métricas de equidad (*Demographic Parity*, *Equalized Odds*, *Disparate Impact*).
-* **Decisión final:** Aprobada la **Opción B**. `PROTECTED_MODEL_EXCLUSION_COLS` en `src/contracts.py` actúa como única fuente de verdad consumida por `src/baseline.py` y `src/train.py` (`--variant both`), excluyendo automáticamente todas las columnas protegidas y sus derivadas presentes en el dataset de entrada (`CODE_GENDER` y `DAYS_BIRTH` en `application_train.parquet`; y adicionalmente `APP_DAYS_EMPLOYED_PERC` en `features_rol1.parquet` y `master_table.parquet`, así como `APP_AGE_YEARS` si se incorpora). Los resultados preliminares en `docs/EXPERIMENTS.md` muestran un coste predictivo acotado al excluirlos (**-0.00367 ROC-AUC**, **-0.00430 PR-AUC** y **+0.00022 Brier** en `rol1` LightGBM); la selección definitiva de la variante a producción se cerrará tras la auditoría *Fairness* (`T14`) y la evaluación de impacto económico (`T12`).
-* **Nota de coherencia para Fase 2 (DiCE — `T13` / `T15`):** las variables accionables definidas en `DICE_ACTIONABLE_COLS` (`AMT_CREDIT`, `AMT_ANNUITY`, `AMT_GOODS_PRICE`, `NAME_CONTRACT_TYPE`) intervienen en ratios precalculados de `rol1` (`APP_INCOME_CREDIT_PERC`, `APP_ANNUITY_INCOME_PERC`, `APP_PAYMENT_RATE`). Para evitar contrafactuales matemáticamente inconsistentes, el *wrapper* de inferencia de DiCE/Streamlit deberá recalcular de forma determinista estos tres ratios cada vez que se perturben `AMT_CREDIT` o `AMT_ANNUITY` antes de invocar `pipeline.predict_proba()`.
+  * `CODE_GENDER` y `DAYS_BIRTH` (`REQUIRED_AUDIT_COLS_ROL1` en `src/contracts.py`) **se conservan siempre en `features_rol1.parquet`** como metadatos necesarios para que Rol 3 ejecute la auditoría *Fairness* en `T14`.
+  * La definición de columnas a excluir en entrenamiento (y de posibles *proxies* a auditar) **no está cerrada ni hardcodeada en `src/contracts.py`**; corresponde consensuarla con Rol 3 (`T14`).
+* **Opciones a consensuar en reunión:**
+  - [ ] **Opción A (Exclusión directa + auditoría de proxies):** Excluir las columnas sensibles acordadas de `X_train`, usando los atributos sensibles exclusivamente en `T14` para auditar sesgo indirecto (*proxy discrimination*).
+  - [ ] **Opción B (Experimento comparativo para el tribunal):** Entrenar dos variantes controladas sobre el mismo `splits.parquet` —**con** (`with_protected`) y **sin** (`without_protected`) las columnas acordadas— para que Rol 3 (`T14`) y Rol 1 (`T12`) cuantifiquen el *trade-off* entre rendimiento/impacto en € y métricas de equidad (*Demographic Parity*, *Equalized Odds*, *Disparate Impact*).
+* **Estado actual y próximos pasos:** `src/baseline.py` y `src/train.py` ya disponen del flag opcional `--variant {with_protected,without_protected,both}` (por defecto `with_protected`) para soportar cualquiera de las dos opciones sin reescribir código. La opción definitiva, la lista de columnas/proxies a excluir (si aplica) y la variante candidata a producción se cerrarán conjuntamente con Rol 3 (`T14`) y Rol 1 (`T12`).
+
+---
+
+## Notas técnicas abiertas para Fase 2 (sin cerrar — a consensuar con cada rol)
+
+* **Coherencia de ratios derivados en contrafactuales DiCE (para Rol 2 — `T13` / `T15`):** las variables candidatas habituales de la solicitud actual (`AMT_CREDIT`, `AMT_ANNUITY`, `AMT_GOODS_PRICE`, `NAME_CONTRACT_TYPE`) intervienen en ratios precalculados de `rol1` (`APP_INCOME_CREDIT_PERC`, `APP_ANNUITY_INCOME_PERC`, `APP_PAYMENT_RATE`). Si Rol 2 decide perturbar alguna de estas columnas en `T13`, conviene valorar un *wrapper* determinista que recalcule esos ratios antes de invocar `pipeline.predict_proba()` para evitar contrafactuales matemáticamente inconsistentes. La selección de variables accionables y el diseño de DiCE corresponden íntegramente a Rol 2.
+* **Estrategia de desbalanceo y calibración cruda (para confirmar con Rol 1 — `T09` / `T12`):** `src/train.py` entrena por defecto sin SMOTE ni `scale_pos_weight` (y soporta `--eval-metric logloss`) para preservar probabilidades crudas bien ordenadas antes de calibrar. Conviene ratificar este punto con Rol 1 antes de congelar `T08`/`T11`.

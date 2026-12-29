@@ -98,6 +98,17 @@ def test_merge_aborts_on_contract_violation(monkeypatch: pytest.MonkeyPatch) -> 
         merge_role_dataframes(_make_rol1(), df2_bad, _make_rol3())
 
 
+def test_merge_aborts_cleanly_on_duplicated_primary_key_column(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Una columna SK_ID_CURR duplicada en rol1 debe reportar fallo de contrato sin crash de pandas."""
+    monkeypatch.setattr(contracts, "EXPECTED_TRAIN_ROWS", 5)
+    df1_dup_pk = pd.concat([_make_rol1(), _make_rol1()[[PRIMARY_KEY]]], axis=1)
+
+    with pytest.raises(ValueError, match="Columnas duplicadas"):
+        merge_role_dataframes(df1_dup_pk, _make_rol2(), _make_rol3())
+
+
 def test_validate_master_dataframe_detects_schema_and_numeric_violations() -> None:
     bad_master = pd.DataFrame(
         {
@@ -111,8 +122,26 @@ def test_validate_master_dataframe_detects_schema_and_numeric_violations() -> No
     assert any("Número de filas incorrecto" in e for e in errors)
     assert any("duplicados" in e for e in errors)
     assert any("no binarios" in e for e in errors)
+    assert any("Fairness" in e and "CODE_GENDER" in e for e in errors)
     assert any("float64" in e for e in errors)
     assert any("±inf" in e for e in errors)
+
+
+def test_validate_master_dataframe_detects_non_integer_pk_target_and_bad_names() -> None:
+    bad_master = pd.DataFrame(
+        {
+            PRIMARY_KEY: np.array([100_001.0, 100_002.0, 100_003.0], dtype=np.float32),
+            TARGET_COL: np.array([0.0, 1.0, 0.0], dtype=np.float32),
+            "DAYS_BIRTH": np.array([-12000, -15000, -18000], dtype=np.int32),
+            "bur_nombre_mal": np.array([1.0, 2.0, 3.0], dtype=np.float32),
+        }
+    )
+
+    errors = validate_master_dataframe(bad_master, expected_rows=3)
+    assert any(PRIMARY_KEY in e and "entero" in e for e in errors)
+    assert any(TARGET_COL in e and "entero binario" in e for e in errors)
+    assert any("CODE_GENDER" in e and "Fairness" in e for e in errors)
+    assert any("UPPER_SNAKE_CASE" in e and "bur_nombre_mal" in e for e in errors)
 
 
 def test_build_master_table_end_to_end_parquet(
@@ -202,6 +231,8 @@ def test_validate_master_dataframe_detects_nullable_float64_nullable_inf_and_uns
         {
             PRIMARY_KEY: np.array([100_001, 100_002, 100_003], dtype=np.int32),
             TARGET_COL: np.array([0, 1, 0], dtype=np.int8),
+            "CODE_GENDER": pd.Series(["F", "M", "F"], dtype="object"),
+            "DAYS_BIRTH": np.array([-12000, -15000, -18000], dtype=np.int32),
             "BUR_NULLABLE_F64": pd.Series([1.0, pd.NA, 2.5], dtype="Float64"),
             "INS_NULLABLE_INF": pd.Series([0.5, pd.NA, np.inf], dtype="Float32"),
             "POS_BAD_DATE": pd.to_datetime(["2026-01-01", "2026-01-02", "2026-01-03"]),

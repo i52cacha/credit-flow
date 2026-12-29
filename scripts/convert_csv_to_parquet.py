@@ -1,7 +1,7 @@
 """Convierte las 7 tablas de Home Credit a Parquet (zstd) en data/interim/.
 
 Si existen CSV en data/raw/, los usa directamente. Si data/raw/ está vacía,
-descarga los ficheros automáticamente mediante kagglehub.
+descarga los ficheros automáticamente mediante kagglehub (dependencia opcional).
 """
 
 from __future__ import annotations
@@ -28,7 +28,14 @@ def resolve_source_dir() -> Path:
         print(f"Usando CSV locales en {RAW_DIR}/")
         return RAW_DIR
 
-    import kagglehub
+    try:
+        import kagglehub
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError(
+            "data/raw/ no contiene CSV de datos y 'kagglehub' no está instalado. "
+            "Coloca los CSV en data/raw/ (desde Kaggle o Drive del equipo) "
+            "o instala la dependencia opcional con: pip install kagglehub"
+        ) from exc
 
     print("data/raw/ sin CSV de datos. Descargando con kagglehub...")
     return Path(kagglehub.competition_download("home-credit-default-risk"))
