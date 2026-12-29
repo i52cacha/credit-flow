@@ -8,14 +8,19 @@ from pathlib import Path
 
 import joblib
 import numpy as np
+import pandas as pd
 import polars as pl
 import pytest
+import shap
 from sklearn.base import clone
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.pipeline import Pipeline
 
 from src import baseline as baseline_mod
+from src import contracts
 from src.baseline import NativeTreePreprocessor, XGBPreprocessor, prepare_feature_matrix
-from src.contracts import PRIMARY_KEY, PROTECTED_MODEL_EXCLUSION_COLS, TARGET_COL
+from src.contracts import PRIMARY_KEY, REQUIRED_AUDIT_COLS_ROL1, TARGET_COL
+from src.merge_master import merge_role_dataframes
 from src.splits import create_splits_dataframe
 from src.train import DEFAULT_TAG, parse_args, run_training_experiments, train_model_cv
 
@@ -170,6 +175,11 @@ def test_train_model_cv_schema_metrics_and_protected_toggle(
 
     assert metrics["model"] == model_type
     assert metrics["exclude_protected"] is exclude_protected
+    assert metrics["random_state"] == 42
+    assert metrics["early_stopping_rounds"] == 15
+    assert metrics["eval_metric"] == "auc"
+    assert isinstance(metrics["params"], dict) and metrics["params"]["learning_rate"] == 0.1
+    assert "n_jobs" not in metrics["params"]
     assert metrics["n_train_cv_rows"] == expected_n_train
     assert metrics["n_folds"] == 5
     assert metrics["mean_best_iteration"] >= 20
@@ -178,10 +188,33 @@ def test_train_model_cv_schema_metrics_and_protected_toggle(
 
     if exclude_protected:
         assert metrics["variant"] == "without_protected"
-        assert set(metrics["dropped_protected_cols"]) == set(PROTECTED_MODEL_EXCLUSION_COLS)
+        assert set(metrics["dropped_protected_cols"]) == set(REQUIRED_AUDIT_COLS_ROL1)
     else:
         assert metrics["variant"] == "with_protected"
         assert metrics["dropped_protected_cols"] == []
+
+
+@pytest.mark.parametrize("model_type", ["lgbm", "xgb"])
+def test_train_model_cv_supports_logloss_eval_metric(model_type: str) -> None:
+    df_master, df_splits = _make_synthetic_master(300)
+    params = (
+        {"n_estimators": 50, "learning_rate": 0.1, "min_child_samples": 10}
+        if model_type == "lgbm"
+        else {"n_estimators": 50, "learning_rate": 0.1, "min_child_weight": 5}
+    )
+    oof_df, metrics, _, _ = train_model_cv(
+        df_master,
+        df_splits,
+        model_type=model_type,
+        early_stopping_rounds=10,
+        eval_metric="logloss",
+        params_override=params,
+        n_jobs=1,
+    )
+    expected_native = "binary_logloss" if model_type == "lgbm" else "logloss"
+    assert metrics["eval_metric"] == expected_native
+    assert oof_df["y_pred_proba"].null_count() == 0
+    assert metrics["oof_roc_auc"] > 0.65
 
 
 @pytest.mark.parametrize("model_type", ["lgbm", "xgb"])
@@ -229,7 +262,7 @@ def test_train_model_cv_fit_final_holdout_and_joblib_roundtrip(
 
     test_df = df_master.filter(pl.col(PRIMARY_KEY).is_in(list(expected_test_ids))).head(10)
     X_test, _, _, _ = prepare_feature_matrix(
-        test_df, exclude_protected=True, protected_cols=PROTECTED_MODEL_EXCLUSION_COLS
+        test_df, exclude_protected=True, protected_cols=REQUIRED_AUDIT_COLS_ROL1
     )
     X_test.iloc[0, X_test.columns.get_loc("NAME_CONTRACT_TYPE")] = "UNSEEN_AT_INFERENCE"
     X_test.iloc[1, X_test.columns.get_loc("EXT_SOURCE_2")] = np.nan
@@ -249,6 +282,46 @@ def test_train_model_cv_raises_when_evaluate_holdout_without_fit_final() -> None
             model_type="lgbm",
             fit_final=False,
             evaluate_holdout=True,
+            n_jobs=1,
+        )
+
+
+def test_train_model_cv_rejects_null_and_invalid_target() -> None:
+    """Rechaza TARGET con nulos en CV y TARGET fuera de {0, 1} en evaluación Hold-out."""
+    df_master, df_splits = _make_synthetic_master(200)
+    first_train_id = int(df_splits.filter(pl.col("split") == "train")[PRIMARY_KEY][0])
+    first_test_id = int(df_splits.filter(pl.col("split") == "test")[PRIMARY_KEY][0])
+
+    df_null_train = df_master.with_columns(
+        pl.when(pl.col(PRIMARY_KEY) == first_train_id)
+        .then(None)
+        .otherwise(pl.col(TARGET_COL))
+        .alias(TARGET_COL)
+    )
+    with pytest.raises(ValueError, match="nulos"):
+        train_model_cv(
+            df_null_train,
+            df_splits,
+            model_type="lgbm",
+            params_override={"n_estimators": 20, "learning_rate": 0.1},
+            n_jobs=1,
+        )
+
+    df_bad_test = df_master.with_columns(
+        pl.when(pl.col(PRIMARY_KEY) == first_test_id)
+        .then(pl.lit(2, dtype=pl.Int8))
+        .otherwise(pl.col(TARGET_COL))
+        .alias(TARGET_COL)
+    )
+    with pytest.raises(ValueError, match="fuera de"):
+        train_model_cv(
+            df_bad_test,
+            df_splits,
+            model_type="lgbm",
+            fit_final=True,
+            evaluate_holdout=True,
+            early_stopping_rounds=5,
+            params_override={"n_estimators": 20, "learning_rate": 0.1},
             n_jobs=1,
         )
 
@@ -415,7 +488,7 @@ def test_saved_joblib_pipeline_matches_raw_pandas_inference_without_skew(
 
     # Ruta A: vía prepare_feature_matrix (como en entrenamiento)
     X_prepared, _, _, _ = prepare_feature_matrix(
-        raw_polars, exclude_protected=True, protected_cols=PROTECTED_MODEL_EXCLUSION_COLS
+        raw_polars, exclude_protected=True, protected_cols=REQUIRED_AUDIT_COLS_ROL1
     )
     # Ruta B: DataFrame pandas directo (como en Fase 2 / Streamlit / DiCE), conservando NaN en categóricas y ±inf
     X_raw_pd = raw_polars.to_pandas()[list(X_prepared.columns)]
@@ -430,7 +503,7 @@ def test_saved_joblib_pipeline_matches_raw_pandas_inference_without_skew(
 
 @pytest.mark.parametrize("model_type", ["lgbm", "xgb"])
 def test_xgb_native_categorical_and_normalized_gain_importance(model_type: str) -> None:
-    """Verifica soporte categórico nativo en XGBoost (A1) e importancia por gain normalizada (M3)."""
+    """Verifica soporte categórico nativo en XGBoost e importancia por ganancia total normalizada."""
     df_master, df_splits = _make_synthetic_master(400)
     _, metrics, final_pipeline, _ = train_model_cv(
         df_master,
@@ -445,8 +518,9 @@ def test_xgb_native_categorical_and_normalized_gain_importance(model_type: str) 
 
     assert final_pipeline is not None
     final_model = final_pipeline.named_steps["model"]
-    assert final_model.get_params()["importance_type"] == "gain"
-    assert metrics["feature_importance_type"] == "gain"
+    expected_imp_type = "gain" if model_type == "lgbm" else "total_gain"
+    assert final_model.get_params()["importance_type"] == expected_imp_type
+    assert metrics["feature_importance_type"] == expected_imp_type
 
     top_items = metrics["feature_importance_top20"]
     assert len(top_items) > 0
@@ -497,6 +571,64 @@ def test_final_pipeline_clone_refits_without_fit_kwargs_preserving_categoricals(
         assert list(cloned_pipe.named_steps["model"].feature_name_) == (
             metrics["num_cols"] + metrics["cat_cols"]
         )
+
+
+@pytest.mark.parametrize("model_type", ["lgbm", "xgb"])
+def test_phase2_integration_calibrated_classifier_and_shap_tree_explainer(
+    model_type: str,
+    tmp_path: Path,
+) -> None:
+    """Smoke test de compatibilidad de interfaz del .joblib con librerías estándar de Fase 2.
+
+    Valida únicamente que el Pipeline serializado por Rol 4 se clona y opera sin errores
+    de contrato (tipos/NaN/categorías) al consumirse desde CalibratedClassifierCV o
+    shap.TreeExplainer; no prescribe la metodología de calibración (Rol 1, T09/T12)
+    ni de explicabilidad (Rol 2, T13).
+    """
+    df_master, df_splits = _make_synthetic_master(300)
+    params = (
+        {"n_estimators": 30, "learning_rate": 0.1, "min_child_samples": 10}
+        if model_type == "lgbm"
+        else {"n_estimators": 30, "learning_rate": 0.1, "min_child_weight": 5}
+    )
+    _, _, final_pipeline, _ = train_model_cv(
+        df_master,
+        df_splits,
+        model_type=model_type,
+        exclude_protected=True,
+        early_stopping_rounds=10,
+        fit_final=True,
+        evaluate_holdout=False,
+        params_override=params,
+        n_jobs=1,
+    )
+    assert final_pipeline is not None
+
+    model_path = tmp_path / f"phase2_{model_type}.joblib"
+    joblib.dump(final_pipeline, model_path, compress=3)
+    reloaded = joblib.load(model_path)
+
+    cv_df = df_master.join(df_splits, on=PRIMARY_KEY, how="inner").filter(pl.col("split") == "train")
+    X_cv, _, _, _ = prepare_feature_matrix(
+        cv_df, exclude_protected=True, protected_cols=REQUIRED_AUDIT_COLS_ROL1
+    )
+    y_cv = cv_df[TARGET_COL].to_numpy().astype(np.int8)
+
+    # 1. Compatibilidad de interfaz con CalibratedClassifierCV (clonación del Pipeline completo)
+    cal = CalibratedClassifierCV(estimator=clone(reloaded), method="sigmoid", cv=3)
+    cal.fit(X_cv, y_cv)
+    cal_probs = cal.predict_proba(X_cv.head(20))[:, 1]
+    assert cal_probs.shape == (20,)
+    assert np.isfinite(cal_probs).all()
+    assert (cal_probs >= 0.0).all() and (cal_probs <= 1.0).all()
+
+    # 2. Compatibilidad de interfaz con shap.TreeExplainer sobre el estimador + NativeTreePreprocessor
+    X_sample_proc = reloaded.named_steps["preprocessor"].transform(X_cv.head(10))
+    explainer = shap.TreeExplainer(reloaded.named_steps["model"])
+    explanation = explainer(X_sample_proc)
+    shap_vals = np.asarray(explanation.values)
+    assert shap_vals.shape[:2] == X_sample_proc.shape
+    assert np.isfinite(shap_vals).all()
 
 
 def test_run_training_experiments_upserts_and_overwrites_metrics(tmp_path: Path) -> None:
@@ -558,6 +690,50 @@ def test_run_training_experiments_upserts_and_overwrites_metrics(tmp_path: Path)
     overwritten = json.loads(metrics_path.read_text(encoding="utf-8"))
     assert len(overwritten["experiments"]) == 1
     assert overwritten["experiments"][0]["model"] == "xgb"
+
+
+def test_run_training_experiments_rejects_conflicting_input_path_without_overwrite(
+    tmp_path: Path,
+) -> None:
+    """Reutilizar el mismo tag con distinto dataset sin --overwrite-metrics debe abortar."""
+    df_master, df_splits = _make_synthetic_master(200)
+    input_a = tmp_path / "features_rol1.parquet"
+    input_b = tmp_path / "master_table.parquet"
+    splits_path = tmp_path / "splits.parquet"
+    oof_dir = tmp_path / "processed"
+    models_dir = tmp_path / "models"
+
+    df_master.write_parquet(input_a, compression="zstd")
+    df_master.write_parquet(input_b, compression="zstd")
+    df_splits.write_parquet(splits_path, compression="zstd")
+
+    fast_params = {"lgbm": {"n_estimators": 20, "learning_rate": 0.1}}
+    run_training_experiments(
+        input_path=input_a,
+        splits_path=splits_path,
+        tag="shared_tag",
+        models=("lgbm",),
+        variants=(False,),
+        oof_dir=oof_dir,
+        models_dir=models_dir,
+        early_stopping_rounds=5,
+        params_by_model=fast_params,
+        n_jobs=1,
+    )
+
+    with pytest.raises(ValueError, match="Conflicto de input_path"):
+        run_training_experiments(
+            input_path=input_b,
+            splits_path=splits_path,
+            tag="shared_tag",
+            models=("lgbm",),
+            variants=(True,),
+            oof_dir=oof_dir,
+            models_dir=models_dir,
+            early_stopping_rounds=5,
+            params_by_model=fast_params,
+            n_jobs=1,
+        )
 
 
 def test_run_training_experiments_serializes_relative_posix_paths_and_default_tag(
@@ -675,14 +851,166 @@ def test_train_model_cv_handles_numeric_only_and_all_nan_column(model_type: str)
     assert not np.isnan(preds).any()
 
 
+@pytest.mark.parametrize("model_type", ["lgbm", "xgb"])
+def test_end_to_end_merge_master_to_train_and_raw_pandas_inference(
+    model_type: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Integración completa merge_master (dtypes nullables/bool) -> Parquet -> train -> .joblib -> pandas crudo."""
+    n_rows = 200
+    monkeypatch.setattr(contracts, "EXPECTED_TRAIN_ROWS", n_rows)
+    rng = np.random.default_rng(7)
+
+    ids = np.arange(300_000, 300_000 + n_rows, dtype=np.int32)
+    ext2 = rng.uniform(0.0, 1.0, size=n_rows).astype(np.float32)
+    days_birth = rng.integers(-22_000, -8_000, size=n_rows, dtype=np.int32)
+    days_employed = rng.integers(-4_000, -50, size=n_rows).astype(np.float32)
+    bur_debt_full = rng.uniform(0.0, 1.5, size=n_rows).astype(np.float32)
+
+    logits = -1.2 - 2.6 * ext2 + 1.2 * bur_debt_full + rng.normal(0.0, 0.3, size=n_rows)
+    probs = 1.0 / (1.0 + np.exp(-logits))
+    target = (probs > np.quantile(probs, 0.75)).astype(np.int8)
+
+    contracts_col = pd.Series(
+        rng.choice(["Cash loans", "Revolving loans"], size=n_rows), dtype="object"
+    )
+    contracts_col.iloc[0] = None
+    macro_col = pd.Categorical(
+        rng.choice(["Finanzas", "Industria", "Otros"], size=n_rows)
+    )
+    macro_col = pd.Series(macro_col)
+    macro_col.iloc[1] = np.nan
+
+    df_rol1 = pd.DataFrame(
+        {
+            PRIMARY_KEY: ids,
+            TARGET_COL: target,
+            "CODE_GENDER": pd.Series(rng.choice(["F", "M"], size=n_rows), dtype="object"),
+            "DAYS_BIRTH": days_birth,
+            "DAYS_EMPLOYED": days_employed,
+            "EXT_SOURCE_2": ext2,
+            "NAME_CONTRACT_TYPE": contracts_col,
+            "APP_MACRO_SECTOR": macro_col,
+            "PREV_COUNT": rng.integers(0, 8, size=n_rows, dtype=np.int16),
+        }
+    )
+
+    n_rol2 = 160
+    bur_cnt_nullable = pd.Series(rng.integers(1, 10, size=n_rol2), dtype="Int32")
+    bur_cnt_nullable.iloc[0] = pd.NA
+    df_rol2 = pd.DataFrame(
+        {
+            PRIMARY_KEY: ids[:n_rol2],
+            "BUR_DEBT_RATIO": bur_debt_full[:n_rol2],
+            "BUR_CNT_LOANS": rng.integers(1, 6, size=n_rol2, dtype=np.int16),
+            "BUR_HAS_OVERDUE": rng.choice([True, False], size=n_rol2),
+            "BUR_CNT_NULLABLE": bur_cnt_nullable,
+        }
+    )
+
+    rol3_slice = slice(30, 170)
+    n_rol3 = 140
+    ins_dpd = pd.Series(rng.uniform(0.0, 10.0, size=n_rol3).astype(np.float32), dtype="Float32")
+    ins_dpd.iloc[0] = pd.NA
+    pos_flag = pd.Series(rng.choice([True, False], size=n_rol3), dtype="boolean")
+    pos_flag.iloc[1] = pd.NA
+    df_rol3 = pd.DataFrame(
+        {
+            PRIMARY_KEY: ids[rol3_slice],
+            "INS_DPD_MAX": ins_dpd,
+            "POS_FLAG_NULLABLE": pos_flag,
+            "CC_UTIL_MEAN": rng.uniform(0.0, 1.0, size=n_rol3).astype(np.float32),
+        }
+    )
+
+    master_pd = merge_role_dataframes(df_rol1, df_rol2, df_rol3, validate_inputs=True)
+    master_path = tmp_path / "master_table.parquet"
+    master_pd.to_parquet(master_path, index=False, compression="zstd")
+
+    master_pl = pl.read_parquet(master_path)
+    splits_pl = create_splits_dataframe(master_pl, test_size=0.20, n_splits=5, random_state=42)
+    params = (
+        {"n_estimators": 35, "learning_rate": 0.1, "min_child_samples": 10}
+        if model_type == "lgbm"
+        else {"n_estimators": 35, "learning_rate": 0.1, "min_child_weight": 5}
+    )
+    _, metrics, final_pipeline, holdout_df = train_model_cv(
+        master_pl,
+        splits_pl,
+        model_type=model_type,
+        exclude_protected=True,
+        early_stopping_rounds=10,
+        fit_final=True,
+        evaluate_holdout=True,
+        params_override=params,
+        n_jobs=1,
+    )
+    assert final_pipeline is not None
+    assert holdout_df is not None
+    assert metrics["oof_roc_auc"] > 0.65
+
+    model_path = tmp_path / f"e2e_{model_type}.joblib"
+    joblib.dump(final_pipeline, model_path, compress=3)
+    reloaded = joblib.load(model_path)
+
+    test_ids = sorted(
+        splits_pl.filter(pl.col("split") == "test")[PRIMARY_KEY].head(10).to_list()
+    )
+    test_pl = master_pl.filter(pl.col(PRIMARY_KEY).is_in(test_ids)).sort(PRIMARY_KEY)
+    X_prepared, _, _, _ = prepare_feature_matrix(
+        test_pl, exclude_protected=True, protected_cols=REQUIRED_AUDIT_COLS_ROL1
+    )
+
+    raw_pd = pd.read_parquet(master_path)
+    X_raw_pd = (
+        raw_pd.loc[raw_pd[PRIMARY_KEY].isin(test_ids)]
+        .sort_values(PRIMARY_KEY)[list(X_prepared.columns)]
+    )
+
+    preds_prepared = reloaded.predict_proba(X_prepared)[:, 1]
+    preds_raw_pd = reloaded.predict_proba(X_raw_pd)[:, 1]
+    np.testing.assert_allclose(preds_prepared, preds_raw_pd, rtol=0.0, atol=1e-7)
+
+    # Inferencia unitaria (escenario Streamlit / DiCE) con NaN en categóricas y +inf en flotante
+    X_single = X_raw_pd.iloc[[0]].copy()
+    X_single.loc[:, "NAME_CONTRACT_TYPE"] = np.nan
+    X_single.loc[:, "APP_MACRO_SECTOR"] = np.nan
+    X_single.loc[:, "EXT_SOURCE_2"] = np.float32(np.inf)
+    preds_single = reloaded.predict_proba(X_single)[:, 1]
+    assert preds_single.shape == (1,)
+    assert np.isfinite(preds_single).all()
+    assert 0.0 <= float(preds_single[0]) <= 1.0
+
+
 def test_parse_args_defaults_and_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["train"])
+    defaults = parse_args()
+    assert defaults.tag == DEFAULT_TAG == "v1"
+    assert defaults.model == "lgbm"
+    assert defaults.variant == "with_protected"
+    assert defaults.fit_final is False
+    assert defaults.evaluate_holdout is False
+
     monkeypatch.setattr(
         sys,
         "argv",
-        ["train", "--model", "xgb", "--fit-final", "--evaluate-holdout"],
+        [
+            "train",
+            "--model",
+            "xgb",
+            "--variant",
+            "without_protected",
+            "--eval-metric",
+            "logloss",
+            "--fit-final",
+            "--evaluate-holdout",
+        ],
     )
     args = parse_args()
     assert args.tag == DEFAULT_TAG == "v1"
     assert args.model == "xgb"
+    assert args.variant == "without_protected"
+    assert args.eval_metric == "logloss"
     assert args.fit_final is True
     assert args.evaluate_holdout is True

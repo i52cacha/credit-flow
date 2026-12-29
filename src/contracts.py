@@ -31,25 +31,10 @@ ROLE_PATHS = {
 }
 
 # =============================================================================
-# Clasificación de columnas para Fase 2 (XAI / DiCE / Fairness EU AI Act)
+# Metadatos mínimos obligatorios para auditoría Fairness (ADR-003 / Rol 3 - T14)
+# Nota: la política de exclusión en entrenamiento y la identificación de proxies
+# quedan pendientes de consenso en ADR-003 junto a Rol 3 (T14).
 # =============================================================================
-PROTECTED_AUDIT_COLS: tuple[str, ...] = (
-    "CODE_GENDER",
-    "DAYS_BIRTH",
-    "APP_AGE_YEARS",
-)
-
-# Columnas derivadas que permiten reconstruir atributos protegidos (p. ej. DAYS_BIRTH)
-PROTECTED_DERIVED_COLS: tuple[str, ...] = (
-    "APP_DAYS_EMPLOYED_PERC",
-)
-
-# Fuente única de verdad para exclusión en entrenamiento (--variant without_protected)
-PROTECTED_MODEL_EXCLUSION_COLS: tuple[str, ...] = (
-    PROTECTED_AUDIT_COLS + PROTECTED_DERIVED_COLS
-)
-
-# Metadatos mínimos obligatorios en features_rol1.parquet para auditar Fairness (T14)
 REQUIRED_AUDIT_COLS_ROL1: tuple[str, ...] = (
     "CODE_GENDER",
     "DAYS_BIRTH",
@@ -179,22 +164,6 @@ RAW_APPLICATION_TRAIN_COLS: frozenset[str] = frozenset(
         "AMT_REQ_CREDIT_BUREAU_QRT",
         "AMT_REQ_CREDIT_BUREAU_YEAR",
     }
-)
-
-DICE_ACTIONABLE_COLS: tuple[str, ...] = (
-    "AMT_CREDIT",
-    "AMT_ANNUITY",
-    "AMT_GOODS_PRICE",
-    "NAME_CONTRACT_TYPE",
-)
-
-IMMUTABLE_PREFIXES: tuple[str, ...] = (
-    "PREV_",
-    "BUR_",
-    "BUR_BAL_",
-    "INS_",
-    "POS_",
-    "CC_",
 )
 
 
@@ -414,7 +383,11 @@ def validate_role_dataframe(
                 f"[{role}] Faltan columnas obligatorias para auditoría Fairness (ADR-003): "
                 f"{missing_audit}"
             )
-        if "DAYS_EMPLOYED" in df.columns:
+        if (
+            "DAYS_EMPLOYED" in supported_feature_cols
+            and pd.api.types.is_numeric_dtype(df["DAYS_EMPLOYED"].dtype)
+            and not pd.api.types.is_bool_dtype(df["DAYS_EMPLOYED"].dtype)
+        ):
             if df["DAYS_EMPLOYED"].eq(SENTINEL_DAYS_EMPLOYED).fillna(False).any():
                 errors.append(
                     f"[{role}] Quedan registros con centinela DAYS_EMPLOYED == "

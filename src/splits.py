@@ -49,6 +49,14 @@ def create_splits_dataframe(
         raise ValueError(f"n_splits debe ser >= 2; recibido: {n_splits}")
 
     base = df.select([PRIMARY_KEY, TARGET_COL])
+    if not base[PRIMARY_KEY].dtype.is_integer():
+        raise ValueError(
+            f"'{PRIMARY_KEY}' debe ser de tipo entero (recibido: {base[PRIMARY_KEY].dtype})."
+        )
+    if not base[TARGET_COL].dtype.is_integer():
+        raise ValueError(
+            f"'{TARGET_COL}' debe ser entero binario (recibido: {base[TARGET_COL].dtype})."
+        )
     if base[PRIMARY_KEY].null_count() > 0 or base[TARGET_COL].null_count() > 0:
         raise ValueError("SK_ID_CURR y TARGET no pueden contener nulos.")
     if base[PRIMARY_KEY].n_unique() != base.height:
@@ -93,7 +101,7 @@ def validate_splits_dataframe(
     splits_df: pl.DataFrame,
     target_df: pl.DataFrame | None = None,
     expected_rows: int | None = None,
-    n_splits: int = DEFAULT_N_SPLITS,
+    n_splits: int | None = DEFAULT_N_SPLITS,
     max_rate_diff: float = 0.02,
     expected_test_size: float | None = None,
     test_size_tol: float = 0.01,
@@ -105,6 +113,15 @@ def validate_splits_dataframe(
     missing_cols = [c for c in REQUIRED_SPLIT_COLS if c not in splits_df.columns]
     if missing_cols:
         return [f"Faltan columnas obligatorias en splits: {missing_cols}"]
+
+    if not splits_df[PRIMARY_KEY].dtype.is_integer():
+        errors.append(
+            f"'{PRIMARY_KEY}' en splits debe ser entero (recibido: {splits_df[PRIMARY_KEY].dtype})."
+        )
+    if not splits_df["fold"].dtype.is_integer():
+        errors.append(
+            f"'fold' en splits debe ser entero (recibido: {splits_df['fold'].dtype})."
+        )
 
     if expected_rows is not None and splits_df.height != expected_rows:
         errors.append(
@@ -133,14 +150,24 @@ def validate_splits_dataframe(
             f"Las filas de test deben tener fold={TEST_FOLD_VALUE}; encontrado: {test_folds}."
         )
 
-    expected_train_folds = set(range(n_splits))
     train_only = splits_df.filter(pl.col("split") == "train")
     train_folds = set(train_only["fold"].drop_nulls().unique().to_list())
-    if train_folds != expected_train_folds:
-        errors.append(
-            f"Los folds de train deben ser {expected_train_folds}; encontrado: {train_folds}."
-        )
-    elif max_fold_size_diff is not None and train_only.height > 0:
+    if n_splits is not None:
+        expected_train_folds = set(range(n_splits))
+        folds_valid = train_folds == expected_train_folds
+        if not folds_valid:
+            errors.append(
+                f"Los folds de train deben ser {expected_train_folds}; encontrado: {train_folds}."
+            )
+    else:
+        expected_train_folds = set(range(len(train_folds)))
+        folds_valid = len(train_folds) >= 2 and train_folds == expected_train_folds
+        if not folds_valid:
+            errors.append(
+                f"Los folds de train deben ser contiguos 0..k-1 con k>=2; encontrado: {train_folds}."
+            )
+
+    if folds_valid and max_fold_size_diff is not None and train_only.height > 0:
         fold_counts = (
             train_only.group_by("fold").agg(pl.len().alias("n"))["n"].to_list()
         )
@@ -163,6 +190,14 @@ def validate_splits_dataframe(
     if target_df is not None:
         if PRIMARY_KEY not in target_df.columns or TARGET_COL not in target_df.columns:
             errors.append("target_df debe contener SK_ID_CURR y TARGET para validar estratificación.")
+        elif not target_df[PRIMARY_KEY].dtype.is_integer():
+            errors.append(
+                f"'{PRIMARY_KEY}' en target_df debe ser entero (recibido: {target_df[PRIMARY_KEY].dtype})."
+            )
+        elif not target_df[TARGET_COL].dtype.is_integer():
+            errors.append(
+                f"'{TARGET_COL}' en target_df debe ser entero binario (recibido: {target_df[TARGET_COL].dtype})."
+            )
         else:
             split_ids = set(splits_df[PRIMARY_KEY].to_list())
             target_ids = set(target_df[PRIMARY_KEY].to_list())
@@ -225,9 +260,12 @@ def build_splits_file(
         )
 
     logger.info("Leyendo claves y target desde %s ...", train_path)
-    df_target = pl.read_parquet(train_path, columns=[PRIMARY_KEY, TARGET_COL]).with_columns(
-        pl.col(PRIMARY_KEY).cast(pl.Int32)
-    )
+    df_raw = pl.read_parquet(train_path, columns=[PRIMARY_KEY, TARGET_COL])
+    if not df_raw[PRIMARY_KEY].dtype.is_integer():
+        raise ValueError(
+            f"'{PRIMARY_KEY}' en {train_path} debe ser entero (recibido: {df_raw[PRIMARY_KEY].dtype})."
+        )
+    df_target = df_raw.with_columns(pl.col(PRIMARY_KEY).cast(pl.Int32))
 
     splits_df = create_splits_dataframe(
         df_target,

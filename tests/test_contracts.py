@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 from src import contracts
@@ -14,6 +15,7 @@ from src.contracts import (
     TARGET_COL,
     validate_role_dataframe,
 )
+from src.splits import DEFAULT_TRAIN_PATH
 
 
 # =============================================================================
@@ -87,6 +89,14 @@ def test_rejects_wrong_row_count_in_rol1() -> None:
     assert any("307511" in e for e in errors)
 
 
+def test_rejects_satellite_exceeding_expected_train_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(contracts, "EXPECTED_TRAIN_ROWS", 3)
+    errors = validate_role_dataframe(_make_valid_rol2(4), "rol2")
+    assert any("Supera el máximo" in e for e in errors)
+
+
 def test_rejects_target_leakage_in_rol2_and_rol3() -> None:
     df2 = _make_valid_rol2()
     df2[TARGET_COL] = np.int8(0)
@@ -146,6 +156,22 @@ def test_rejects_sentinel_days_employed_in_rol1(monkeypatch: pytest.MonkeyPatch)
     assert any(str(SENTINEL_DAYS_EMPLOYED) in e for e in errors)
 
 
+def test_rol1_non_numeric_days_employed_does_not_crash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DAYS_EMPLOYED con dtype no numérico (datetime/Categorical) no debe lanzar TypeError."""
+    monkeypatch.setattr(contracts, "EXPECTED_TRAIN_ROWS", 5)
+    df1_dt = _make_valid_rol1()
+    df1_dt["DAYS_EMPLOYED"] = pd.date_range("2026-01-01", periods=5)
+    errors_dt = validate_role_dataframe(df1_dt, "rol1")
+    assert any("tipos no soportados" in e and "DAYS_EMPLOYED" in e for e in errors_dt)
+
+    df1_cat = _make_valid_rol1()
+    df1_cat["DAYS_EMPLOYED"] = pd.Categorical(["A", "B", "A", "B", "A"])
+    errors_cat = validate_role_dataframe(df1_cat, "rol1")
+    assert errors_cat == []
+
+
 def test_rejects_duplicate_columns_without_crashing() -> None:
     df2 = pd.DataFrame(
         [[100_001, 1.0, 2.0], [100_002, 3.0, 4.0]],
@@ -167,6 +193,21 @@ def test_handles_nullable_dtypes_and_rejects_nullable_float64() -> None:
     errors = validate_role_dataframe(df3, "rol3")
     assert any("float64" in e and "CC_BAD_F64" in e for e in errors)
     assert not any("INS_CNT_NULLABLE" in e for e in errors)
+
+
+def test_handles_pyarrow_dtypes_correctly() -> None:
+    df2 = pd.DataFrame(
+        {
+            PRIMARY_KEY: pd.Series([100_001, 100_002, 100_003], dtype="Int32"),
+            "BUR_ARROW_F32": pd.Series([0.1, None, 0.5], dtype=pd.ArrowDtype(pa.float32())),
+            "BUR_ARROW_STR": pd.Series(["A", None, "B"], dtype=pd.ArrowDtype(pa.string())),
+            "BUR_ARROW_F64": pd.Series([1.0, 2.0, 3.0], dtype=pd.ArrowDtype(pa.float64())),
+        }
+    )
+    errors = validate_role_dataframe(df2, "rol2")
+    assert any("float64" in e and "BUR_ARROW_F64" in e for e in errors)
+    assert not any("BUR_ARROW_F32" in e for e in errors)
+    assert not any("BUR_ARROW_STR" in e for e in errors)
 
 
 def test_rejects_non_integer_primary_key_and_target(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -216,8 +257,26 @@ def test_real_role_parquet_matches_contract(role: str) -> None:
 
     df = pd.read_parquet(path)
     valid_ids = None
-    if role != "rol1" and ROLE_PATHS["rol1"].exists():
-        valid_ids = pd.read_parquet(ROLE_PATHS["rol1"], columns=[PRIMARY_KEY])[PRIMARY_KEY]
+    if role == "rol1":
+        if DEFAULT_TRAIN_PATH.exists():
+            valid_ids = pd.read_parquet(
+                DEFAULT_TRAIN_PATH, columns=[PRIMARY_KEY]
+            )[PRIMARY_KEY]
+    else:
+        ref_path = (
+            ROLE_PATHS["rol1"]
+            if ROLE_PATHS["rol1"].exists()
+            else DEFAULT_TRAIN_PATH
+        )
+        if ref_path.exists():
+            valid_ids = pd.read_parquet(ref_path, columns=[PRIMARY_KEY])[PRIMARY_KEY]
 
     errors = validate_role_dataframe(df, role, valid_ids=valid_ids)
     assert errors == [], f"Fallos de contrato en {path}:\n- " + "\n- ".join(errors)
+
+    if role == "rol1" and valid_ids is not None:
+        rol1_ids = set(df[PRIMARY_KEY].astype(np.int64).tolist())
+        train_ids = set(valid_ids.astype(np.int64).tolist())
+        assert rol1_ids == train_ids, (
+            f"Los SK_ID_CURR de {path} no coinciden exactamente con {DEFAULT_TRAIN_PATH}."
+        )

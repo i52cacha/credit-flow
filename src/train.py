@@ -1,4 +1,4 @@
-"""Entrenamiento de modelos maestros LightGBM y XGBoost (T08 / T11 / ADR-001 / ADR-003).
+"""Entrenamiento de modelos maestros LightGBM y XGBoost (T08 / T11 / ADR-001).
 
 Soporta cualquier tabla validada con SK_ID_CURR y TARGET (master_table.parquet en Fase 2
 o features_rol1.parquet para benchmarks incrementales):
@@ -7,24 +7,28 @@ o features_rol1.parquet para benchmarks incrementales):
        usando el n_estimators óptimo promedio del CV (sin tocar nunca el Hold-out Test).
     3. Evaluación explícita sobre Hold-out Test (20 %) únicamente bajo el flag --evaluate-holdout.
 
+Incluye soporte opcional mediante --variant para exclusión de columnas sensibles una vez
+se cierre ADR-003 con Rol 3 (T14).
+
 Nota de calibración:
     No se aplica SMOTE ni scale_pos_weight para preservar probabilidades bien calibradas
     (Brier Score) y optimizar el umbral de decisión posteriormente con la matriz de costes (€).
 
 Uso desde la raíz del repositorio:
-    # Benchmark incremental sobre Rol 1 (hoy)
-    python -m src.train --input data/processed/features_rol1.parquet --tag rol1 --model lgbm --variant both
+    # Benchmark incremental sobre Rol 1
+    python -m src.train --input data/processed/features_rol1.parquet --tag rol1 --model lgbm
 
     # Entrenamiento V1 sobre Tablón Maestro (T08 - Semana 3)
-    python -m src.train --input data/processed/master_table.parquet --tag v1 --model all --variant both --fit-final
+    python -m src.train --input data/processed/master_table.parquet --tag v1 --model all --fit-final
 
     # Evaluación final congelada sobre Hold-out Test 20 % (T11 - Semana 5)
-    python -m src.train --input data/processed/master_table.parquet --tag final --model lgbm --variant both --fit-final --evaluate-holdout
+    python -m src.train --input data/processed/master_table.parquet --tag final --model lgbm --fit-final --evaluate-holdout
 """
 
 from __future__ import annotations
 
 import argparse
+import gc
 import logging
 from pathlib import Path
 from typing import Literal
@@ -42,35 +46,47 @@ from src.baseline import (
     DEFAULT_RANDOM_STATE,
     PreprocessorType,
     build_preprocessor,
+    extract_binary_target,
     format_artifact_path,
     join_with_splits,
     prepare_feature_matrix,
     upsert_metrics_json,
 )
-from src.contracts import PRIMARY_KEY, PROTECTED_MODEL_EXCLUSION_COLS, TARGET_COL
+from src.contracts import PRIMARY_KEY, REQUIRED_AUDIT_COLS_ROL1, TARGET_COL
 from src.splits import DEFAULT_SPLITS_PATH
 
 DEFAULT_MASTER_PATH = Path("data/processed/master_table.parquet")
 DEFAULT_MODELS_DIR = Path("models")
 DEFAULT_TAG = "v1"
 TrainModelType = Literal["lgbm", "xgb"]
+EvalMetricType = Literal["auc", "logloss"]
 
 logger = logging.getLogger(__name__)
 
 
-def _build_estimator(
+def _resolve_eval_metric(model_type: TrainModelType, eval_metric: EvalMetricType) -> str:
+    """Mapea la métrica lógica ('auc' | 'logloss') al nombre nativo de LightGBM/XGBoost."""
+    if eval_metric == "auc":
+        return "auc"
+    if eval_metric == "logloss":
+        return "binary_logloss" if model_type == "lgbm" else "logloss"
+    raise ValueError(f"eval_metric no soportada: {eval_metric}")
+
+
+def _resolve_estimator_params(
     model_type: TrainModelType,
     random_state: int,
     n_jobs: int,
     n_estimators: int = 2000,
     early_stopping_rounds: int | None = 50,
+    eval_metric: EvalMetricType = "auc",
     params_override: dict | None = None,
-) -> lgb.LGBMClassifier | xgb.XGBClassifier:
-    """Instancia LightGBM o XGBoost con hiperparámetros base sólidos para Home Credit."""
+) -> dict:
+    """Resuelve los hiperparámetros efectivos de LightGBM o XGBoost."""
     overrides = dict(params_override or {})
 
     if model_type == "lgbm":
-        params = {
+        params: dict = {
             "objective": "binary",
             "importance_type": "gain",
             "n_estimators": n_estimators,
@@ -88,16 +104,16 @@ def _build_estimator(
             "verbose": -1,
         }
         params.update(overrides)
-        return lgb.LGBMClassifier(**params)
+        return params
 
     if model_type == "xgb":
         params = {
             "objective": "binary:logistic",
-            "eval_metric": "auc",
+            "eval_metric": _resolve_eval_metric("xgb", eval_metric),
             "tree_method": "hist",
             "enable_categorical": True,
             "max_cat_to_onehot": 4,
-            "importance_type": "gain",
+            "importance_type": "total_gain",
             "n_estimators": n_estimators,
             "learning_rate": 0.03,
             "max_depth": 6,
@@ -112,9 +128,33 @@ def _build_estimator(
         if early_stopping_rounds is not None:
             params["early_stopping_rounds"] = early_stopping_rounds
         params.update(overrides)
-        return xgb.XGBClassifier(**params)
+        return params
 
     raise ValueError(f"model_type no soportado en train.py: {model_type}")
+
+
+def _build_estimator(
+    model_type: TrainModelType,
+    random_state: int,
+    n_jobs: int,
+    n_estimators: int = 2000,
+    early_stopping_rounds: int | None = 50,
+    eval_metric: EvalMetricType = "auc",
+    params_override: dict | None = None,
+) -> lgb.LGBMClassifier | xgb.XGBClassifier:
+    """Instancia LightGBM o XGBoost con hiperparámetros base sólidos para Home Credit."""
+    params = _resolve_estimator_params(
+        model_type=model_type,
+        random_state=random_state,
+        n_jobs=n_jobs,
+        n_estimators=n_estimators,
+        early_stopping_rounds=early_stopping_rounds,
+        eval_metric=eval_metric,
+        params_override=params_override,
+    )
+    if model_type == "lgbm":
+        return lgb.LGBMClassifier(**params)
+    return xgb.XGBClassifier(**params)
 
 
 def _extract_feature_importance(
@@ -137,13 +177,20 @@ def _extract_feature_importance(
     ]
 
 
+def _serialize_params_for_json(params: dict) -> dict:
+    """Filtra metadatos de entorno no relevantes (n_jobs, verbose) para trazabilidad limpia."""
+    excluded = {"n_jobs", "verbose"}
+    return {k: v for k, v in params.items() if k not in excluded}
+
+
 def train_model_cv(
     df_data: pl.DataFrame,
     df_splits: pl.DataFrame,
     model_type: TrainModelType = "lgbm",
     exclude_protected: bool = False,
-    protected_cols: tuple[str, ...] = PROTECTED_MODEL_EXCLUSION_COLS,
+    protected_cols: tuple[str, ...] = REQUIRED_AUDIT_COLS_ROL1,
     early_stopping_rounds: int = 50,
+    eval_metric: EvalMetricType = "auc",
     fit_final: bool = False,
     evaluate_holdout: bool = False,
     params_override: dict | None = None,
@@ -156,10 +203,17 @@ def train_model_cv(
             "Para evaluar el Hold-out Test (--evaluate-holdout) debe activarse también --fit-final."
         )
 
+    native_eval_metric = _resolve_eval_metric(model_type, eval_metric)
     joined = join_with_splits(df_data, df_splits)
 
     # Aislamiento estricto del Hold-out Test (20 %) durante todo el CV
     cv_df = joined.filter(pl.col("split") == "train").sort(PRIMARY_KEY)
+    test_df = (
+        joined.filter(pl.col("split") == "test").sort(PRIMARY_KEY)
+        if evaluate_holdout
+        else None
+    )
+    del joined
     if cv_df.height == 0:
         raise ValueError("No hay filas con split == 'train'.")
 
@@ -168,12 +222,26 @@ def train_model_cv(
         exclude_protected=exclude_protected,
         protected_cols=protected_cols,
     )
-    y_cv = cv_df[TARGET_COL].to_numpy().astype(np.int8)
+    y_cv = extract_binary_target(cv_df)
     folds = cv_df["fold"].to_numpy()
+    cv_ids = cv_df[PRIMARY_KEY].cast(pl.Int32)
+    cv_folds_col = cv_df["fold"].cast(pl.Int8)
+    cv_target_col = cv_df[TARGET_COL].cast(pl.Int8)
+    del cv_df
     unique_folds = sorted(int(f) for f in np.unique(folds))
 
     ordered_feature_names = num_cols + cat_cols
     preproc_type: PreprocessorType = "tree"
+    effective_cv_params = _serialize_params_for_json(
+        _resolve_estimator_params(
+            model_type=model_type,
+            random_state=random_state,
+            n_jobs=n_jobs,
+            early_stopping_rounds=early_stopping_rounds,
+            eval_metric=eval_metric,
+            params_override=params_override,
+        )
+    )
 
     oof_preds = np.full(len(y_cv), np.nan, dtype=np.float64)
     fold_metrics: list[dict] = []
@@ -195,6 +263,7 @@ def train_model_cv(
             random_state=random_state + fold_idx,
             n_jobs=n_jobs,
             early_stopping_rounds=early_stopping_rounds,
+            eval_metric=eval_metric,
             params_override=params_override,
         )
 
@@ -204,7 +273,7 @@ def train_model_cv(
                 y_tr,
                 eval_X=X_va_proc,
                 eval_y=y_va,
-                eval_metric="auc",
+                eval_metric=native_eval_metric,
                 categorical_feature="auto",
                 callbacks=[
                     lgb.early_stopping(stopping_rounds=early_stopping_rounds, verbose=False)
@@ -247,6 +316,9 @@ def train_model_cv(
             fold_record["brier_score"],
         )
 
+        del X_tr, y_tr, X_va, y_va, preprocessor, X_tr_proc, X_va_proc, clf
+        gc.collect()
+
     if np.isnan(oof_preds).any():
         raise RuntimeError("Quedaron filas sin predicción OOF tras completar el CV.")
 
@@ -263,6 +335,10 @@ def train_model_cv(
         "variant": variant_name,
         "exclude_protected": exclude_protected,
         "dropped_protected_cols": dropped_protected,
+        "random_state": int(random_state),
+        "early_stopping_rounds": int(early_stopping_rounds),
+        "eval_metric": native_eval_metric,
+        "params": effective_cv_params,
         "n_train_cv_rows": int(len(y_cv)),
         "n_features": int(X_cv.shape[1]),
         "num_cols": num_cols,
@@ -279,9 +355,9 @@ def train_model_cv(
 
     oof_df = pl.DataFrame(
         {
-            PRIMARY_KEY: cv_df[PRIMARY_KEY].cast(pl.Int32),
-            "fold": cv_df["fold"].cast(pl.Int8),
-            TARGET_COL: cv_df[TARGET_COL].cast(pl.Int8),
+            PRIMARY_KEY: cv_ids,
+            "fold": cv_folds_col,
+            TARGET_COL: cv_target_col,
             "y_pred_proba": pl.Series(oof_preds.astype(np.float32), dtype=pl.Float32),
         }
     )
@@ -313,6 +389,7 @@ def train_model_cv(
             n_jobs=n_jobs,
             n_estimators=mean_best_iter,
             early_stopping_rounds=None,
+            eval_metric=eval_metric,
             params_override=final_overrides,
         )
         final_pipeline = Pipeline(
@@ -322,6 +399,9 @@ def train_model_cv(
             ]
         )
         final_pipeline.fit(X_cv, y_cv)
+        del X_cv, y_cv
+        gc.collect()
+
         metrics["final_n_estimators"] = mean_best_iter
         metrics["feature_importance_type"] = str(getattr(final_clf, "importance_type", "gain"))
         metrics["feature_importance_top20"] = _extract_feature_importance(
@@ -329,13 +409,13 @@ def train_model_cv(
         )
 
         if evaluate_holdout:
-            test_df = joined.filter(pl.col("split") == "test").sort(PRIMARY_KEY)
+            assert test_df is not None
             X_test, _, _, _ = prepare_feature_matrix(
                 test_df,
                 exclude_protected=exclude_protected,
                 protected_cols=protected_cols,
             )
-            y_test = test_df[TARGET_COL].to_numpy().astype(np.int8)
+            y_test = extract_binary_target(test_df)
             test_proba = final_pipeline.predict_proba(X_test)[:, 1]
 
             metrics["holdout"] = {
@@ -359,6 +439,11 @@ def train_model_cv(
                 metrics["holdout"]["pr_auc"],
                 metrics["holdout"]["brier_score"],
             )
+            del X_test, y_test, test_df
+            gc.collect()
+    else:
+        del X_cv, y_cv
+        gc.collect()
 
     return oof_df, metrics, final_pipeline, holdout_df
 
@@ -368,16 +453,18 @@ def run_training_experiments(
     splits_path: Path = DEFAULT_SPLITS_PATH,
     tag: str = DEFAULT_TAG,
     models: tuple[TrainModelType, ...] = ("lgbm",),
-    variants: tuple[bool, ...] = (False, True),
+    variants: tuple[bool, ...] = (False,),
     oof_dir: Path = DEFAULT_OOF_DIR,
     models_dir: Path = DEFAULT_MODELS_DIR,
     fit_final: bool = False,
     evaluate_holdout: bool = False,
     early_stopping_rounds: int = 50,
+    eval_metric: EvalMetricType = "auc",
     params_by_model: dict[str, dict] | None = None,
     random_state: int = DEFAULT_RANDOM_STATE,
     n_jobs: int = -1,
     overwrite_metrics: bool = False,
+    protected_cols: tuple[str, ...] = REQUIRED_AUDIT_COLS_ROL1,
 ) -> list[dict]:
     """Ejecuta entrenamiento CV (y artefactos opcionales) y guarda OOF, .joblib y métricas."""
     if not input_path.exists():
@@ -415,7 +502,9 @@ def run_training_experiments(
                 df_splits=df_splits,
                 model_type=model_type,
                 exclude_protected=exclude_protected,
+                protected_cols=protected_cols,
                 early_stopping_rounds=early_stopping_rounds,
+                eval_metric=eval_metric,
                 fit_final=fit_final,
                 evaluate_holdout=evaluate_holdout,
                 params_override=model_params,
@@ -451,6 +540,9 @@ def run_training_experiments(
                 metrics["oof_brier_score"],
             )
 
+            del oof_df, final_pipeline, holdout_df
+            gc.collect()
+
     metrics_path = models_dir / f"{tag}_metrics.json"
     upsert_metrics_json(
         metrics_path=metrics_path,
@@ -478,8 +570,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--variant",
         choices=("with_protected", "without_protected", "both"),
-        default="both",
-        help="Comparativa ADR-003 con/sin atributos protegidos (PROTECTED_MODEL_EXCLUSION_COLS; por defecto: both).",
+        default="with_protected",
+        help="Variante respecto a atributos sensibles (ADR-003 pendiente de consenso; por defecto: with_protected).",
     )
     parser.add_argument("--oof-dir", type=Path, default=DEFAULT_OOF_DIR)
     parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
@@ -494,6 +586,12 @@ def parse_args() -> argparse.Namespace:
         help="Evalúa el modelo final sobre Hold-out Test 20 %% (solo evaluación final T11/T12).",
     )
     parser.add_argument("--early-stopping-rounds", type=int, default=50)
+    parser.add_argument(
+        "--eval-metric",
+        choices=("auc", "logloss"),
+        default="auc",
+        help="Métrica de early stopping en CV (por defecto: auc).",
+    )
     parser.add_argument("--random-state", type=int, default=DEFAULT_RANDOM_STATE)
     parser.add_argument("--n-jobs", type=int, default=-1)
     parser.add_argument(
@@ -530,6 +628,7 @@ def main() -> None:
         fit_final=args.fit_final,
         evaluate_holdout=args.evaluate_holdout,
         early_stopping_rounds=args.early_stopping_rounds,
+        eval_metric=args.eval_metric,
         random_state=args.random_state,
         n_jobs=args.n_jobs,
         overwrite_metrics=args.overwrite_metrics,

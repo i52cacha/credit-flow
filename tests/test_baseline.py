@@ -1,4 +1,4 @@
-"""Tests unitarios y anti-leakage para src/baseline.py (T02 / ADR-001 / ADR-003)."""
+"""Tests unitarios y anti-leakage para src/baseline.py (T02 / ADR-001)."""
 
 from __future__ import annotations
 
@@ -10,19 +10,24 @@ import numpy as np
 import pandas as pd
 import polars as pl
 import pytest
+from sklearn.exceptions import NotFittedError
 
 from src import baseline as baseline_mod
 from src.baseline import (
+    CategoricalSanitizer,
     NativeTreePreprocessor,
+    NumericSanitizer,
     build_preprocessor,
+    extract_binary_target,
     format_artifact_path,
     join_with_splits,
     parse_args,
     prepare_feature_matrix,
     run_baseline_experiments,
     train_baseline_cv,
+    upsert_metrics_json,
 )
-from src.contracts import PRIMARY_KEY, PROTECTED_MODEL_EXCLUSION_COLS, TARGET_COL
+from src.contracts import PRIMARY_KEY, REQUIRED_AUDIT_COLS_ROL1, TARGET_COL
 from src.splits import create_splits_dataframe
 
 
@@ -84,16 +89,25 @@ def test_prepare_feature_matrix_excludes_protected_and_sanitizes_values() -> Non
         assert meta not in X_with.columns
         assert meta not in X_without.columns
 
-    # ADR-003: exclusión exacta de atributos protegidos presentes en el dataset
-    expected_protected = [c for c in PROTECTED_MODEL_EXCLUSION_COLS if c in df_train.columns]
+    # Exclusión por defecto limitada a REQUIRED_AUDIT_COLS_ROL1 (sin fijar proxies unilateralmente)
+    expected_protected = [c for c in REQUIRED_AUDIT_COLS_ROL1 if c in df_train.columns]
     assert dropped_with == []
     assert set(dropped_without) == set(expected_protected)
     for col in expected_protected:
         assert col in X_with.columns
         assert col not in X_without.columns
+    assert "APP_DAYS_EMPLOYED_PERC" in X_without.columns
     assert X_without.shape[1] == X_with.shape[1] - len(expected_protected)
 
-    # ±inf -> NaN, booleanos -> numéricos, String/Categorical nulos -> "__MISSING__"
+    # Soporte para lista explícita de columnas a excluir (cuando Rol 3 cierre ADR-003)
+    custom_protected = ("CODE_GENDER", "DAYS_BIRTH", "APP_DAYS_EMPLOYED_PERC")
+    X_custom, _, _, dropped_custom = prepare_feature_matrix(
+        joined, exclude_protected=True, protected_cols=custom_protected
+    )
+    assert set(dropped_custom) == set(custom_protected)
+    assert "APP_DAYS_EMPLOYED_PERC" not in X_custom.columns
+
+    # ±inf -> NaN, booleanos -> numéricos, String/Categorical nulos -> "__MISSING__" en string nativo
     for col in num_with:
         vals = X_with[col].to_numpy(dtype=np.float64)
         assert not np.isinf(vals).any()
@@ -101,6 +115,7 @@ def test_prepare_feature_matrix_excludes_protected_and_sanitizes_values() -> Non
     assert "CODE_GENDER" in cat_with
     assert "APP_MACRO_SECTOR" in cat_with
     assert "CODE_GENDER" not in cat_without
+    assert isinstance(X_with["NAME_CONTRACT_TYPE"].dtype, pd.StringDtype)
     assert not X_with["NAME_CONTRACT_TYPE"].isna().any()
 
 
@@ -169,14 +184,21 @@ def test_train_baseline_cv_schema_probabilities_and_metrics(
 
     assert metrics["model"] == model_type
     assert metrics["exclude_protected"] is exclude_protected
+    assert metrics["random_state"] == 42
+    assert isinstance(metrics["params"], dict) and len(metrics["params"]) > 0
     assert metrics["n_train_cv_rows"] == expected_n_train
     assert metrics["n_folds"] == 5
     assert len(metrics["folds"]) == 5
     assert 0.65 < metrics["oof_roc_auc"] <= 1.0
     assert 0.0 < metrics["oof_brier_score"] < 0.25
 
+    if model_type == "lgbm":
+        assert metrics["mean_best_iteration"] >= 1
+    else:
+        assert "mean_best_iteration" not in metrics
+
     if exclude_protected:
-        expected_protected = [c for c in PROTECTED_MODEL_EXCLUSION_COLS if c in df_train.columns]
+        expected_protected = [c for c in REQUIRED_AUDIT_COLS_ROL1 if c in df_train.columns]
         assert metrics["variant"] == "without_protected"
         assert set(metrics["dropped_protected_cols"]) == set(expected_protected)
     else:
@@ -251,6 +273,42 @@ def test_run_baseline_experiments_end_to_end(tmp_path: Path) -> None:
         assert reloaded.height == exp["n_train_cv_rows"]
 
 
+def test_run_baseline_experiments_rejects_conflicting_train_path_without_overwrite(
+    tmp_path: Path,
+) -> None:
+    df_train, df_splits = _make_synthetic_dataset(200)
+    train_a = tmp_path / "train_a.parquet"
+    train_b = tmp_path / "train_b.parquet"
+    splits_path = tmp_path / "splits.parquet"
+    oof_dir = tmp_path / "processed"
+    metrics_path = tmp_path / "models" / "baseline_metrics.json"
+
+    df_train.write_parquet(train_a, compression="zstd")
+    df_train.write_parquet(train_b, compression="zstd")
+    df_splits.write_parquet(splits_path, compression="zstd")
+
+    run_baseline_experiments(
+        train_path=train_a,
+        splits_path=splits_path,
+        models=("logreg",),
+        variants=(False,),
+        oof_dir=oof_dir,
+        metrics_path=metrics_path,
+        n_jobs=1,
+    )
+
+    with pytest.raises(ValueError, match="Conflicto de input_path"):
+        run_baseline_experiments(
+            train_path=train_b,
+            splits_path=splits_path,
+            models=("logreg",),
+            variants=(True,),
+            oof_dir=oof_dir,
+            metrics_path=metrics_path,
+            n_jobs=1,
+        )
+
+
 def test_run_baseline_experiments_raises_when_files_missing(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="convert_csv_to_parquet"):
         run_baseline_experiments(
@@ -269,7 +327,7 @@ def test_run_baseline_experiments_raises_when_files_missing(tmp_path: Path) -> N
         )
 
 
-def test_join_with_splits_rejects_partial_duplicates_and_reserved_cols() -> None:
+def test_join_with_splits_rejects_bad_inputs_and_accepts_custom_n_splits() -> None:
     df_train, df_splits = _make_synthetic_dataset(100)
 
     with pytest.raises(ValueError, match="Desajuste 1:1"):
@@ -282,6 +340,46 @@ def test_join_with_splits_rejects_partial_duplicates_and_reserved_cols() -> None
     df_reserved = df_train.with_columns(pl.lit("train").alias("split"))
     with pytest.raises(ValueError, match="columnas reservadas"):
         join_with_splits(df_reserved, df_splits)
+
+    df_float_pk = df_train.with_columns(pl.col(PRIMARY_KEY).cast(pl.Float32))
+    with pytest.raises(ValueError, match="tipo entero"):
+        join_with_splits(df_float_pk, df_splits)
+
+    # Soporte para splits con k != 5 (p. ej. 3 folds)
+    splits_3 = create_splits_dataframe(df_train, test_size=0.20, n_splits=3, random_state=42)
+    joined_3 = join_with_splits(df_train, splits_3)
+    assert joined_3.height == df_train.height
+
+
+def test_extract_binary_target_and_baseline_reject_corrupted_target() -> None:
+    """Rechaza TARGET faltante, no entero, con nulos o valores fuera de {0, 1}."""
+    df_train, df_splits = _make_synthetic_dataset(100)
+    first_train_id = int(df_splits.filter(pl.col("split") == "train")[PRIMARY_KEY][0])
+
+    df_null = df_train.with_columns(
+        pl.when(pl.col(PRIMARY_KEY) == first_train_id)
+        .then(None)
+        .otherwise(pl.col(TARGET_COL))
+        .alias(TARGET_COL)
+    )
+    with pytest.raises(ValueError, match="nulos"):
+        train_baseline_cv(df_null, df_splits, model_type="logreg", n_jobs=1)
+
+    df_out_of_range = df_train.with_columns(
+        pl.when(pl.col(PRIMARY_KEY) == first_train_id)
+        .then(pl.lit(2, dtype=pl.Int8))
+        .otherwise(pl.col(TARGET_COL))
+        .alias(TARGET_COL)
+    )
+    with pytest.raises(ValueError, match="fuera de"):
+        train_baseline_cv(df_out_of_range, df_splits, model_type="logreg", n_jobs=1)
+
+    df_float = df_train.with_columns(pl.col(TARGET_COL).cast(pl.Float32))
+    with pytest.raises(ValueError, match="entero binario"):
+        extract_binary_target(df_float)
+
+    with pytest.raises(ValueError, match="columna objetivo"):
+        extract_binary_target(df_train.drop(TARGET_COL))
 
 
 def test_build_preprocessor_tree_keeps_float32_and_feature_names() -> None:
@@ -298,10 +396,60 @@ def test_build_preprocessor_tree_keeps_float32_and_feature_names() -> None:
     assert X_proc.shape == (len(X_pd), len(num_cols) + len(cat_cols))
     assert list(X_proc.columns) == num_cols + cat_cols
     assert list(preprocessor.get_feature_names_out()) == num_cols + cat_cols
+    assert list(preprocessor.feature_names_in_) == list(X_pd.columns)
+    assert preprocessor.n_features_in_ == X_pd.shape[1]
     for col in num_cols:
         assert X_proc[col].dtype == np.float32
     for col in cat_cols:
         assert isinstance(X_proc[col].dtype, pd.CategoricalDtype)
+
+
+def test_native_tree_preprocessor_handles_ndarray_reordered_and_missing_cols() -> None:
+    """Verifica robustez para Fase 2: ndarray (2D/1D), columnas reordenadas, faltantes y NotFittedError."""
+    df_train, df_splits = _make_synthetic_dataset(80)
+    joined = df_train.join(df_splits, on=PRIMARY_KEY, how="inner")
+    X_pd, num_cols, cat_cols, _ = prepare_feature_matrix(joined, exclude_protected=False)
+
+    pre = NativeTreePreprocessor(num_cols=num_cols, cat_cols=cat_cols)
+    with pytest.raises(NotFittedError):
+        pre.transform(X_pd)
+
+    X_fit = pre.fit_transform(X_pd)
+
+    # 1. Columnas reordenadas en DataFrame -> salida idéntica
+    X_reordered = pre.transform(X_pd[list(reversed(X_pd.columns))])
+    pd.testing.assert_frame_equal(X_fit, X_reordered)
+
+    # 2. Entrada np.ndarray 2D (escenario CalibratedClassifierCV / SHAP / DiCE) -> salida idéntica
+    X_arr_2d = pre.transform(X_pd.to_numpy())
+    pd.testing.assert_frame_equal(X_fit.reset_index(drop=True), X_arr_2d.reset_index(drop=True))
+
+    # 3. Entrada np.ndarray 1D (fila unitaria) -> salida idéntica a la fila 0
+    X_arr_1d = pre.transform(X_pd.iloc[0].to_numpy())
+    pd.testing.assert_frame_equal(
+        X_fit.iloc[[0]].reset_index(drop=True),
+        X_arr_1d.reset_index(drop=True),
+    )
+
+    # 4. Columna faltante en DataFrame o dimensión errónea en ndarray -> ValueError
+    with pytest.raises(ValueError, match="Faltan columnas requeridas"):
+        pre.transform(X_pd.drop(columns=[num_cols[0]]))
+
+    with pytest.raises(ValueError, match="Número de columnas incompatible"):
+        pre.transform(X_pd.to_numpy()[:, :-1])
+
+
+def test_numeric_and_categorical_sanitizers_handle_ndarrays_and_pd_na() -> None:
+    num_arr = np.array([[1.0, np.inf, pd.NA], [-np.inf, 2.5, None]], dtype=object)
+    num_out = NumericSanitizer(dtype="float32").fit_transform(num_arr)
+    assert num_out.dtype == np.float32
+    assert not np.isinf(num_out).any()
+    assert np.isnan(num_out[0, 1]) and np.isnan(num_out[0, 2]) and np.isnan(num_out[1, 0])
+
+    cat_arr = np.array([["A", None], [pd.NA, "B"]], dtype=object)
+    cat_out = CategoricalSanitizer().fit_transform(cat_arr)
+    assert cat_out[0, 1] == "__MISSING__"
+    assert cat_out[1, 0] == "__MISSING__"
 
 
 def test_prepare_feature_matrix_supports_polars_enum_and_rejects_bad_dtypes() -> None:
@@ -404,6 +552,34 @@ def test_run_baseline_experiments_upserts_and_overwrites_metrics(tmp_path: Path)
     assert overwritten["experiments"][0]["model"] == "logreg"
 
 
+def test_upsert_metrics_json_raises_on_conflicting_input_path(tmp_path: Path) -> None:
+    """Bloquea upsert sobre un JSON cuyo input_path difiere salvo que overwrite=True."""
+    metrics_path = tmp_path / "v1_metrics.json"
+    upsert_metrics_json(
+        metrics_path=metrics_path,
+        new_experiments=[{"model": "lgbm", "variant": "with_protected", "oof_roc_auc": 0.77}],
+        metadata={"tag": "v1", "input_path": "data/processed/features_rol1.parquet"},
+        overwrite=False,
+    )
+
+    with pytest.raises(ValueError, match="Conflicto de input_path"):
+        upsert_metrics_json(
+            metrics_path=metrics_path,
+            new_experiments=[{"model": "xgb", "variant": "with_protected", "oof_roc_auc": 0.78}],
+            metadata={"tag": "v1", "input_path": "data/processed/master_table.parquet"},
+            overwrite=False,
+        )
+
+    overwritten = upsert_metrics_json(
+        metrics_path=metrics_path,
+        new_experiments=[{"model": "xgb", "variant": "with_protected", "oof_roc_auc": 0.78}],
+        metadata={"tag": "v1", "input_path": "data/processed/master_table.parquet"},
+        overwrite=True,
+    )
+    assert overwritten["input_path"] == "data/processed/master_table.parquet"
+    assert len(overwritten["experiments"]) == 1
+
+
 def test_format_artifact_path_relativizes_paths_inside_repo(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -445,6 +621,7 @@ def test_run_baseline_experiments_serializes_relative_posix_paths(
     )
 
     saved = json.loads(metrics_path.read_text(encoding="utf-8"))
+    assert saved["input_path"] == "data/interim/application_train.parquet"
     exp = saved["experiments"][0]
     assert exp["train_path"] == "data/interim/application_train.parquet"
     assert exp["oof_path"] == "data/processed/oof_baseline_logreg_with_protected.parquet"
@@ -470,6 +647,12 @@ def test_train_baseline_cv_handles_numeric_only_and_all_nan_column(model_type: s
 
 
 def test_parse_args_accepts_cli_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["baseline"])
+    defaults = parse_args()
+    assert defaults.model == "logreg"
+    assert defaults.variant == "with_protected"
+    assert defaults.overwrite_metrics is False
+
     monkeypatch.setattr(
         sys,
         "argv",

@@ -12,6 +12,7 @@ Uso desde la raíz del repositorio:
 from __future__ import annotations
 
 import argparse
+import gc
 import logging
 from pathlib import Path
 
@@ -21,8 +22,10 @@ import pandas as pd
 from src.contracts import (
     EXPECTED_TRAIN_ROWS,
     PRIMARY_KEY,
+    REQUIRED_AUDIT_COLS_ROL1,
     ROLE_PATHS,
     TARGET_COL,
+    VALID_COL_REGEX,
     float_byte_width,
     is_supported_feature_series,
     validate_role_dataframe,
@@ -82,6 +85,11 @@ def validate_master_dataframe(
     if PRIMARY_KEY not in df.columns:
         errors.append(f"Falta la clave primaria '{PRIMARY_KEY}'.")
     else:
+        pk_dtype = df[PRIMARY_KEY].dtype
+        if not pd.api.types.is_integer_dtype(pk_dtype) or pd.api.types.is_bool_dtype(pk_dtype):
+            errors.append(
+                f"'{PRIMARY_KEY}' debe ser de tipo entero (recibido: {pk_dtype})."
+            )
         if df[PRIMARY_KEY].isna().any():
             errors.append(f"'{PRIMARY_KEY}' contiene valores nulos tras el merge.")
         if not df[PRIMARY_KEY].is_unique:
@@ -90,13 +98,32 @@ def validate_master_dataframe(
     if TARGET_COL not in df.columns:
         errors.append(f"Falta la columna objetivo '{TARGET_COL}'.")
     else:
+        target_dtype = df[TARGET_COL].dtype
+        if not pd.api.types.is_integer_dtype(target_dtype) or pd.api.types.is_bool_dtype(
+            target_dtype
+        ):
+            errors.append(
+                f"'{TARGET_COL}' debe ser entero binario (recibido: {target_dtype})."
+            )
         if df[TARGET_COL].isna().any():
             errors.append(f"'{TARGET_COL}' contiene valores nulos.")
         invalid_targets = set(df[TARGET_COL].dropna().unique().tolist()) - {0, 1}
         if invalid_targets:
             errors.append(f"'{TARGET_COL}' contiene valores no binarios: {invalid_targets}.")
 
+    missing_audit = [c for c in REQUIRED_AUDIT_COLS_ROL1 if c not in df.columns]
+    if missing_audit:
+        errors.append(
+            f"Faltan columnas obligatorias para auditoría Fairness (ADR-003): {missing_audit}."
+        )
+
     feature_cols = [c for c in df.columns if c not in (PRIMARY_KEY, TARGET_COL)]
+    bad_names = [c for c in feature_cols if not VALID_COL_REGEX.match(str(c))]
+    if bad_names:
+        errors.append(
+            f"Nombres no conformes a UPPER_SNAKE_CASE ASCII ({len(bad_names)}): {bad_names[:5]}."
+        )
+
     unsupported_cols = [
         f"{c}:{df[c].dtype}"
         for c in feature_cols
@@ -144,7 +171,8 @@ def merge_role_dataframes(
 
         valid_ids = (
             df_rol1[PRIMARY_KEY]
-            if PRIMARY_KEY in df_rol1.columns and not df_rol1[PRIMARY_KEY].isna().any()
+            if df_rol1.columns.tolist().count(PRIMARY_KEY) == 1
+            and not df_rol1[PRIMARY_KEY].isna().any()
             else None
         )
         rol2_errors = validate_role_dataframe(df_rol2, "rol2", valid_ids=valid_ids)
@@ -165,6 +193,7 @@ def merge_role_dataframes(
             )
 
     n_base = len(df_rol1)
+    pk_dtype = df_rol1[PRIMARY_KEY].dtype
     cov_rol2 = df_rol1[PRIMARY_KEY].isin(df_rol2[PRIMARY_KEY]).mean() * 100
     cov_rol3 = df_rol1[PRIMARY_KEY].isin(df_rol3[PRIMARY_KEY]).mean() * 100
     logger.info(
@@ -174,9 +203,8 @@ def merge_role_dataframes(
         cov_rol3,
     )
 
+    # Ensamblaje escalonado liberando copias intermedias para reducir el pico de RAM en T07
     df_rol2_join = _prepare_satellite_for_left_join(df_rol2)
-    df_rol3_join = _prepare_satellite_for_left_join(df_rol3)
-
     master = pd.merge(
         df_rol1,
         df_rol2_join,
@@ -184,6 +212,10 @@ def merge_role_dataframes(
         how="left",
         validate="one_to_one",
     )
+    del df_rol2_join
+    gc.collect()
+
+    df_rol3_join = _prepare_satellite_for_left_join(df_rol3)
     master = pd.merge(
         master,
         df_rol3_join,
@@ -191,9 +223,12 @@ def merge_role_dataframes(
         how="left",
         validate="one_to_one",
     )
+    del df_rol3_join
+    gc.collect()
 
     # Preservar el dtype compacto de SK_ID_CURR
-    master[PRIMARY_KEY] = master[PRIMARY_KEY].astype(df_rol1[PRIMARY_KEY].dtype)
+    if master[PRIMARY_KEY].dtype != pk_dtype:
+        master[PRIMARY_KEY] = master[PRIMARY_KEY].astype(pk_dtype)
 
     # En un LEFT JOIN, columnas enteras de rol2/rol3 con clientes sin match
     # reciben NaN y pandas las promociona a float64 -> bajarlas a float32 (incl. Float64 nullable).
@@ -246,6 +281,8 @@ def build_master_table(
     )
 
     master = merge_role_dataframes(df_rol1, df_rol2, df_rol3, validate_inputs=True)
+    del df_rol1, df_rol2, df_rol3
+    gc.collect()
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     master.to_parquet(output_path, index=False, compression="zstd")
