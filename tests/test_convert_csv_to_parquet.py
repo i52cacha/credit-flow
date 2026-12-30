@@ -55,6 +55,70 @@ def test_convert_all_csvs_skips_excluded_files_and_downcasts(tmp_path: Path) -> 
     }
 
 
+def test_convert_all_csvs_rejects_empty_and_header_only_csv(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    out_dir = tmp_path / "out"
+    raw_dir.mkdir()
+
+    (raw_dir / "empty.csv").write_bytes(b"")
+    with pytest.raises(ValueError, match="vacío"):
+        c2p.convert_all_csvs(raw_dir, out_dir)
+    (raw_dir / "empty.csv").unlink()
+
+    (raw_dir / "header.csv").write_text("SK_ID_CURR,AMT\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="filas de datos"):
+        c2p.convert_all_csvs(raw_dir, out_dir)
+    assert list(out_dir.iterdir()) == []
+
+
+def test_convert_all_csvs_infers_schema_over_all_rows(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    out_dir = tmp_path / "out"
+    raw_dir.mkdir()
+    rows = [f"{i},{i}" for i in range(1, 301)] + ["301,XNA"]
+    (raw_dir / "late.csv").write_text("ID,VAL\n" + "\n".join(rows) + "\n", encoding="utf-8")
+
+    c2p.convert_all_csvs(raw_dir, out_dir)
+
+    df = pl.read_parquet(out_dir / "late.parquet")
+    assert df.schema == {"ID": pl.Int32, "VAL": pl.String}
+    assert df["VAL"][-1] == "XNA"
+
+
+def test_convert_all_csvs_overflow_leaves_no_partial_parquet(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    out_dir = tmp_path / "out"
+    raw_dir.mkdir()
+    (raw_dir / "big.csv").write_text("ID\n1\n3000000000\n", encoding="utf-8")
+
+    raised = False
+    try:
+        c2p.convert_all_csvs(raw_dir, out_dir)
+    except Exception:
+        raised = True
+    assert raised
+
+    assert list(out_dir.iterdir()) == []
+
+
+def test_convert_all_csvs_skips_existing_unless_overwrite(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    out_dir = tmp_path / "out"
+    raw_dir.mkdir()
+    csv = raw_dir / "t.csv"
+    csv.write_text("ID\n1\n", encoding="utf-8")
+
+    c2p.convert_all_csvs(raw_dir, out_dir)
+    csv.write_text("ID\n1\n2\n", encoding="utf-8")
+
+    c2p.convert_all_csvs(raw_dir, out_dir)
+    assert pl.read_parquet(out_dir / "t.parquet").height == 1
+
+    c2p.convert_all_csvs(raw_dir, out_dir, overwrite=True)
+    assert pl.read_parquet(out_dir / "t.parquet").height == 2
+    assert list(out_dir.glob("*.tmp")) == []
+
+
 def test_convert_all_csvs_handles_empty_directory(tmp_path: Path) -> None:
     raw_dir = tmp_path / "empty_raw"
     out_dir = tmp_path / "empty_out"
