@@ -14,13 +14,16 @@ from __future__ import annotations
 import argparse
 import gc
 import logging
+import os
+import tempfile
+import warnings
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from src import contracts
 from src.contracts import (
-    EXPECTED_TRAIN_ROWS,
     PRIMARY_KEY,
     REQUIRED_AUDIT_COLS_ROL1,
     ROLE_PATHS,
@@ -65,11 +68,35 @@ def _prepare_satellite_for_left_join(df: pd.DataFrame) -> pd.DataFrame:
     return df.astype({c: "boolean" for c in numpy_bool_cols})
 
 
+def validate_rol1_ids_against_splits(
+    df_rol1: pd.DataFrame, splits_path: Path
+) -> list[str]:
+    """Comprueba que los IDs de rol1 coincidan con TODOS los IDs de splits (train + test)."""
+    splits_ids = pd.read_parquet(Path(splits_path), columns=[PRIMARY_KEY])[PRIMARY_KEY]
+    rol1_set = set(df_rol1[PRIMARY_KEY].dropna().astype(np.int64).tolist())
+    splits_set = set(splits_ids.astype(np.int64).tolist())
+    errors: list[str] = []
+    if len(df_rol1) != len(splits_ids):
+        errors.append(
+            f"rol1 tiene {len(df_rol1)} filas y splits {len(splits_ids)}."
+        )
+    missing = splits_set - rol1_set
+    extra = rol1_set - splits_set
+    if missing:
+        errors.append(f"rol1 no contiene {len(missing)} SK_ID_CURR presentes en splits.")
+    if extra:
+        errors.append(f"rol1 contiene {len(extra)} SK_ID_CURR inexistentes en splits.")
+    return errors
+
+
 def validate_master_dataframe(
     df: pd.DataFrame,
-    expected_rows: int = EXPECTED_TRAIN_ROWS,
+    expected_rows: int | None = None,
+    reference_rol1: pd.DataFrame | None = None,
 ) -> list[str]:
     """Valida invariantes críticos del Tablón Maestro tras el ensamblaje."""
+    if expected_rows is None:
+        expected_rows = contracts.EXPECTED_TRAIN_ROWS
     errors: list[str] = []
 
     dup_cols = df.columns[df.columns.duplicated()].tolist()
@@ -118,7 +145,12 @@ def validate_master_dataframe(
         )
 
     feature_cols = [c for c in df.columns if c not in (PRIMARY_KEY, TARGET_COL)]
-    bad_names = [c for c in feature_cols if not VALID_COL_REGEX.match(str(c))]
+    non_str_names = [c for c in feature_cols if not isinstance(c, str)]
+    if non_str_names:
+        errors.append(f"Nombres de columna que no son str: {non_str_names[:5]}.")
+    bad_names = [
+        c for c in feature_cols if isinstance(c, str) and not VALID_COL_REGEX.fullmatch(c)
+    ]
     if bad_names:
         errors.append(
             f"Nombres no conformes a UPPER_SNAKE_CASE ASCII ({len(bad_names)}): {bad_names[:5]}."
@@ -153,6 +185,16 @@ def validate_master_dataframe(
     if inf_cols:
         errors.append(f"Columnas con valores ±inf ({len(inf_cols)}): {inf_cols[:5]}.")
 
+    if reference_rol1 is not None:
+        for key in (PRIMARY_KEY, TARGET_COL):
+            if key in df.columns and key in reference_rol1.columns:
+                if not df[key].reset_index(drop=True).equals(
+                    reference_rol1[key].reset_index(drop=True)
+                ):
+                    errors.append(
+                        f"'{key}' del master no coincide (valores, orden o dtype) con rol1."
+                    )
+
     return errors
 
 
@@ -163,6 +205,15 @@ def merge_role_dataframes(
     validate_inputs: bool = True,
 ) -> pd.DataFrame:
     """Valida y ensambla en memoria los DataFrames de rol1, rol2 y rol3."""
+    collision_errors = check_column_collisions(
+        {"rol1": df_rol1, "rol2": df_rol2, "rol3": df_rol3}
+    )
+    if collision_errors and not validate_inputs:
+        formatted = "\n  - ".join(collision_errors)
+        raise ValueError(
+            f"Se aborta el ensamblaje por colisión de columnas:\n  - {formatted}"
+        )
+
     if validate_inputs:
         all_errors: list[str] = []
 
@@ -175,15 +226,15 @@ def merge_role_dataframes(
             and not df_rol1[PRIMARY_KEY].isna().any()
             else None
         )
-        rol2_errors = validate_role_dataframe(df_rol2, "rol2", valid_ids=valid_ids)
+        # Si rol1 es inválido ya se reporta como error; evitar el warning redundante de valid_ids=None
+        with warnings.catch_warnings():
+            if valid_ids is None:
+                warnings.simplefilter("ignore", UserWarning)
+            rol2_errors = validate_role_dataframe(df_rol2, "rol2", valid_ids=valid_ids)
+            rol3_errors = validate_role_dataframe(df_rol3, "rol3", valid_ids=valid_ids)
         all_errors.extend(rol2_errors)
-
-        rol3_errors = validate_role_dataframe(df_rol3, "rol3", valid_ids=valid_ids)
         all_errors.extend(rol3_errors)
 
-        collision_errors = check_column_collisions(
-            {"rol1": df_rol1, "rol2": df_rol2, "rol3": df_rol3}
-        )
         all_errors.extend(f"[merge] {e}" for e in collision_errors)
 
         if all_errors:
@@ -241,9 +292,25 @@ def merge_role_dataframes(
             len(promoted_float64),
         )
         for col in promoted_float64:
-            master[col] = master[col].to_numpy(dtype=np.float32, na_value=np.nan)
+            was_integer = any(
+                col in src.columns
+                and pd.api.types.is_integer_dtype(src[col].dtype)
+                and not pd.api.types.is_bool_dtype(src[col].dtype)
+                for src in (df_rol2, df_rol3)
+            )
+            arr = master[col].to_numpy(dtype=np.float64, na_value=np.nan)
+            if was_integer and (np.abs(arr[~np.isnan(arr)]) > 2**24).any():
+                warnings.warn(
+                    f"Columna entera '{col}' convertida a float32 con valores > 2**24: "
+                    "posible pérdida de precisión.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            master[col] = arr.astype(np.float32)
 
-    master_errors = validate_master_dataframe(master, expected_rows=n_base)
+    master_errors = validate_master_dataframe(
+        master, expected_rows=n_base, reference_rol1=df_rol1
+    )
     if master_errors:
         formatted = "\n  - ".join(master_errors)
         raise ValueError(
@@ -258,9 +325,26 @@ def build_master_table(
     rol2_path: Path = ROLE_PATHS["rol2"],
     rol3_path: Path = ROLE_PATHS["rol3"],
     output_path: Path = DEFAULT_MASTER_PATH,
+    splits_path: Path | None = None,
 ) -> pd.DataFrame:
-    """Lee los Parquet de los 3 roles, los valida, ensambla y guarda master_table.parquet."""
+    """Lee los Parquet de los 3 roles, los valida, ensambla y guarda master_table.parquet.
+
+    Si se indica ``splits_path``, los IDs de rol1 deben coincidir con todos los de splits.parquet.
+    """
+    rol1_path, rol2_path, rol3_path = Path(rol1_path), Path(rol2_path), Path(rol3_path)
+    output_path = Path(output_path)
+    splits_path = Path(splits_path) if splits_path is not None else None
+
+    if output_path.suffix != ".parquet":
+        raise ValueError(f"output_path debe tener sufijo '.parquet': {output_path}")
     input_paths = {"rol1": rol1_path, "rol2": rol2_path, "rol3": rol3_path}
+    resolved_output = output_path.resolve()
+    clashes = [role for role, path in input_paths.items() if path.resolve() == resolved_output]
+    if clashes:
+        raise ValueError(
+            f"output_path coincide con la entrada de {clashes}: {output_path}"
+        )
+
     missing = [f"{role}: {path}" for role, path in input_paths.items() if not path.exists()]
     if missing:
         raise FileNotFoundError(
@@ -272,6 +356,12 @@ def build_master_table(
     df_rol1 = pd.read_parquet(rol1_path)
     df_rol2 = pd.read_parquet(rol2_path)
     df_rol3 = pd.read_parquet(rol3_path)
+
+    if splits_path is not None:
+        splits_errors = validate_rol1_ids_against_splits(df_rol1, splits_path)
+        if splits_errors:
+            formatted = "\n  - ".join(splits_errors)
+            raise ValueError(f"rol1 no cumple la alineación con splits:\n  - {formatted}")
 
     logger.info(
         "Dimensiones de entrada -> rol1: %s | rol2: %s | rol3: %s",
@@ -285,7 +375,16 @@ def build_master_table(
     gc.collect()
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    master.to_parquet(output_path, index=False, compression="zstd")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=output_path.parent, prefix=f".{output_path.stem}.", suffix=".tmp"
+    )
+    os.close(fd)
+    try:
+        master.to_parquet(tmp_name, index=False, compression="zstd", compression_level=3)
+        os.replace(tmp_name, output_path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
     ram_mb = master.memory_usage(deep=True).sum() / (1024 * 1024)
     disk_mb = output_path.stat().st_size / (1024 * 1024)
@@ -307,6 +406,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rol2", type=Path, default=ROLE_PATHS["rol2"])
     parser.add_argument("--rol3", type=Path, default=ROLE_PATHS["rol3"])
     parser.add_argument("--output", type=Path, default=DEFAULT_MASTER_PATH)
+    parser.add_argument(
+        "--splits",
+        type=Path,
+        default=None,
+        help="Opcional: splits.parquet para validar los IDs de rol1 (train + test).",
+    )
     return parser.parse_args()
 
 
@@ -322,6 +427,7 @@ def main() -> None:
         rol2_path=args.rol2,
         rol3_path=args.rol3,
         output_path=args.output,
+        splits_path=args.splits,
     )
 
 

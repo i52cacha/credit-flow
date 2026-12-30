@@ -14,8 +14,12 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import logging
+import os
+import tempfile
+from importlib import metadata as importlib_metadata
 from pathlib import Path
 from typing import Literal
 
@@ -73,8 +77,10 @@ def _to_float_array(
         else:
             arr = np.array(raw, dtype=dtype, copy=True)
 
-    if arr.size > 0 and np.isinf(arr).any():
-        arr[np.isinf(arr)] = np.nan
+    if arr.size > 0:
+        inf_mask = np.isinf(arr)
+        if inf_mask.any():
+            arr[inf_mask] = np.nan
     return arr
 
 
@@ -137,6 +143,10 @@ class NativeTreePreprocessor(BaseEstimator, TransformerMixin):
 
     Acepta tanto pd.DataFrame como np.ndarray (compatibilidad con CalibratedClassifierCV,
     SHAP y wrappers contrafactuales DiCE en Fase 2) preservando nombres exactos de salida.
+
+    Un np.ndarray en transform() debe respetar el orden de columnas
+    list(self.feature_names_in_) (el de fit). Las categorías no vistas durante fit se
+    mapean a NaN.
     """
 
     def __init__(
@@ -643,27 +653,62 @@ def format_artifact_path(path: Path, root: Path | None = None) -> str:
         return path.as_posix()
 
 
+def compute_file_sha256(path: Path, chunk_size: int = 1 << 20) -> str:
+    """Calcula el SHA-256 de un fichero leyéndolo por bloques."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(chunk_size), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def get_library_versions() -> dict[str, str]:
+    """Versiones instaladas de las librerías que determinan la reproducibilidad."""
+    packages = {
+        "sklearn": "scikit-learn",
+        "lightgbm": "lightgbm",
+        "xgboost": "xgboost",
+        "polars": "polars",
+        "pandas": "pandas",
+    }
+    return {name: importlib_metadata.version(dist) for name, dist in packages.items()}
+
+
+def _json_default(obj: object) -> object:
+    """Serializa tipos NumPy escalares y Path en json.dumps."""
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, Path):
+        return obj.as_posix()
+    raise TypeError(f"Objeto de tipo {type(obj).__name__} no serializable a JSON.")
+
+
 def upsert_metrics_json(
     metrics_path: Path,
     new_experiments: list[dict],
     metadata: dict | None = None,
     overwrite: bool = False,
 ) -> dict:
-    """Guarda métricas haciendo upsert por (model, variant), salvo overwrite=True."""
+    """Guarda métricas (escritura atómica) haciendo upsert por (model, variant).
+
+    Con overwrite=False lanza ValueError si hay conflicto de input_path o splits_sha256, o si
+    se intenta reemplazar un experimento previo que ya contiene la evaluación "holdout".
+    """
     merged_experiments: list[dict] = []
     if not overwrite and metrics_path.exists():
         prev_payload = json.loads(metrics_path.read_text(encoding="utf-8"))
-        if (
-            metadata
-            and metadata.get("input_path")
-            and prev_payload.get("input_path")
-            and prev_payload.get("input_path") != metadata["input_path"]
-        ):
-            raise ValueError(
-                f"Conflicto de input_path al hacer upsert en {metrics_path}: "
-                f"previo='{prev_payload.get('input_path')}' vs nuevo='{metadata['input_path']}'. "
-                "Usa --overwrite-metrics o un --tag distinto para evitar mezclar datasets."
-            )
+        for field in ("input_path", "splits_sha256"):
+            if (
+                metadata
+                and metadata.get(field)
+                and prev_payload.get(field)
+                and prev_payload.get(field) != metadata[field]
+            ):
+                raise ValueError(
+                    f"Conflicto de {field} al hacer upsert en {metrics_path}: "
+                    f"previo='{prev_payload.get(field)}' vs nuevo='{metadata[field]}'. "
+                    "Usa --overwrite-metrics o un --tag distinto para evitar mezclar datasets."
+                )
         merged_experiments = list(prev_payload.get("experiments", []))
 
     index_by_key = {
@@ -673,6 +718,11 @@ def upsert_metrics_json(
     for exp in new_experiments:
         key = (exp.get("model"), exp.get("variant"))
         if key in index_by_key:
+            if not overwrite and "holdout" in merged_experiments[index_by_key[key]]:
+                raise ValueError(
+                    f"El experimento {key} ya contiene evaluación 'holdout' en {metrics_path}; "
+                    "no se puede reemplazar sin --overwrite-metrics."
+                )
             merged_experiments[index_by_key[key]] = exp
         else:
             index_by_key[key] = len(merged_experiments)
@@ -680,11 +730,19 @@ def upsert_metrics_json(
 
     payload: dict = dict(metadata or {})
     payload["experiments"] = merged_experiments
+    text = json.dumps(payload, indent=2, ensure_ascii=False, default=_json_default) + "\n"
+
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
-    metrics_path.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
+    fd, tmp_name = tempfile.mkstemp(
+        dir=metrics_path.parent, prefix=f".{metrics_path.name}.", suffix=".tmp"
     )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, metrics_path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
     return payload
 
 
@@ -718,6 +776,9 @@ def run_baseline_experiments(
     oof_dir.mkdir(parents=True, exist_ok=True)
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
     rel_train_path = format_artifact_path(train_path)
+    rel_splits_path = format_artifact_path(splits_path)
+    splits_sha256 = compute_file_sha256(splits_path)
+    library_versions = get_library_versions()
 
     results: list[dict] = []
     for model_type in models:
@@ -738,6 +799,9 @@ def run_baseline_experiments(
             oof_path = oof_dir / f"{oof_prefix}_{model_type}_{label}.parquet"
             oof_df.write_parquet(oof_path, compression="zstd", compression_level=3)
             metrics["train_path"] = rel_train_path
+            metrics["splits_path"] = rel_splits_path
+            metrics["splits_sha256"] = splits_sha256
+            metrics["library_versions"] = library_versions
             metrics["oof_path"] = format_artifact_path(oof_path)
             results.append(metrics)
 
@@ -756,7 +820,12 @@ def run_baseline_experiments(
     upsert_metrics_json(
         metrics_path=metrics_path,
         new_experiments=results,
-        metadata={"input_path": rel_train_path},
+        metadata={
+            "input_path": rel_train_path,
+            "splits_path": rel_splits_path,
+            "splits_sha256": splits_sha256,
+            "library_versions": library_versions,
+        },
         overwrite=overwrite_metrics,
     )
     logger.info("Métricas guardadas en %s", metrics_path)

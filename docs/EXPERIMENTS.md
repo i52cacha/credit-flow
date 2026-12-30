@@ -30,8 +30,8 @@ Este documento centraliza la evolución empírica del proyecto sobre la misma pa
    * **+0.01165** ROC-AUC (`0.74410 → 0.75575`), **+0.01942** PR-AUC (`0.21850 → 0.23792`) y **-0.00085** en Brier Score (`0.06890 → 0.06805`).
 2. **Ablación controlada — Regularización (`raw_control`) vs. *Feature Engineering* de Rol 1 (`rol1`):**
    * Al evaluar `application_train.parquet` con el mismo motor regularizado de `src/train.py` (`learning_rate=0.03`, `min_child_samples=50`, `colsample_bytree=0.7`, `reg_alpha=1.0`, `reg_lambda=5.0`) se descompone limpiamente el salto total de **+0.01490** ROC-AUC respecto a `T02` LightGBM:
-     * **Efecto puro de regularización (`T02` LightGBM → `raw_control`, mismas 120 columnas crudas):** **+0.00246** ROC-AUC (`0.75575 → 0.75821`), **+0.00246** PR-AUC (`0.23792 → 0.24038`), **-0.00012** Brier (`0.06805 → 0.06793`) y menor dispersión entre folds (`±0.00153 → ±0.00119`).
-     * **Efecto puro del *feature engineering* de Rol 1 (`raw_control` → `rol1`, mismo motor e hiperparámetros idénticos):** al limpiar el centinela `DAYS_EMPLOYED == 365243`, añadir ratios financieros/sectoriales (`APP_`) y agregar `previous_application` (`PREV_`, 21 variables nuevas en total), el rendimiento sube **+0.01244** ROC-AUC (`0.75821 → 0.77065`, **83,5 %** de la ganancia total), **+0.01554** PR-AUC (`0.24038 → 0.25592`) y **-0.00077** Brier (`0.06793 → 0.06716`).
+     * **Efecto conjunto de hiperparámetros, regularización y preprocesamiento (`T02` LightGBM → `raw_control`, mismas 120 columnas crudas):** el cambio frente a `baseline_metrics.json` agrupa `learning_rate`, `n_estimators`, `colsample_bytree`, `min_child_samples`/`reg_*` y el preprocesador (`NativeTreePreprocessor`), por lo que no aísla el efecto de la regularización por sí sola. **+0.00246** ROC-AUC (`0.75575 → 0.75821`), **+0.00246** PR-AUC (`0.23792 → 0.24038`), **-0.00012** Brier (`0.06805 → 0.06793`) y menor dispersión entre folds (`±0.00153 → ±0.00119`).
+     * **Efecto puro del *feature engineering* de Rol 1 (`raw_control` → `rol1`, mismo motor e hiperparámetros idénticos):** al limpiar el centinela `DAYS_EMPLOYED == 365243`, añadir ratios financieros/sectoriales (`APP_`) y agregar `previous_application` (`PREV_`, 21 variables nuevas (`APP_` + macro + `PREV_`) en total), el rendimiento sube **+0.01244** ROC-AUC (`0.75821 → 0.77065`, **83,5 %** de la ganancia total), **+0.01554** PR-AUC (`0.24038 → 0.25592`) y **-0.00077** Brier (`0.06793 → 0.06716`).
    * **Mejora acumulada frente al Baseline lineal (`logreg` crudo):** **+0.02655** ROC-AUC, **+0.03742** PR-AUC y **-0.00174** Brier Score.
    * **Alta estabilidad entre particiones:** la desviación estándar entre los 5 folds cae progresivamente de **`0.00311`** (`logreg`) y **`0.00153`** (`lgbm` base) a **`0.00119`** (`raw_control`) y **`0.00094`** en `rol1`.
 
@@ -73,7 +73,7 @@ Este documento centraliza la evolución empírica del proyecto sobre la misma pa
 | 4 | 575 | 0.75709 | 0.23647 | 0.06817 |
 | **OOF Global** | **478 (media)** | **0.75821** | **0.24038** | **0.06793** |
 
-### 3.3 Benchmark incremental — `features_rol1.parquet` (143 columnas)
+### 3.3 Benchmark incremental — `features_rol1.parquet` (141 features (143 columnas))
 
 * **Comando reproducible:**
   ```bash
@@ -94,13 +94,15 @@ Este documento centraliza la evolución empírica del proyecto sobre la misma pa
 
 Para verificar la reproducibilidad completa de las tablas anteriores en local sin tocar `data/raw/` ni los ficheros `.gitkeep`:
 
-> **Precaución:** antes de borrar `data/processed/features_rol*.parquet`, asegúrate de poder regenerarlos desde sus notebooks correspondientes (`notebooks/01_`–`03_`) o de conservar una copia. Si solo quieres regenerar los artefactos de modelado (Rol 4), omite el borrado de `data/interim/` y de `features_rol*.parquet`.
+> **Precaución:** el bloque siguiente borra `data/interim/*.parquet` (regenerable con `scripts/convert_csv_to_parquet.py`), `data/processed/splits.parquet`, `data/processed/oof_*.parquet` y `models/{baseline,raw_control,rol1}_metrics.json`. **No** borra `data/processed/features_rol*.parquet`. Si solo quieres regenerar los artefactos de modelado (Rol 4), omite el borrado de `data/interim/`.
 
 ```bash
 # 1. Limpiar artefactos generados (respeta data/raw/ y los .gitkeep)
 rm -f data/interim/*.parquet
 rm -f data/processed/splits.parquet data/processed/oof_*.parquet
 rm -f models/baseline_metrics.json models/raw_control_metrics.json models/rol1_metrics.json
+# Equivalente en PowerShell:
+# Remove-Item -Force -ErrorAction SilentlyContinue data\interim\*.parquet, data\processed\splits.parquet, data\processed\oof_*.parquet, models\baseline_metrics.json, models\raw_control_metrics.json, models\rol1_metrics.json
 
 # 2. Regenerar ingesta y particiones congeladas (ADR-001)
 python scripts/convert_csv_to_parquet.py
@@ -119,7 +121,7 @@ pytest
 
 ## 4. Verificación automática y cobertura de tests (`pytest` / CI)
 
-Última ejecución validada en local (Python 3.14, `pytest 9.2.0`): **`107 passed, 3 skipped, 0 warnings`** (110 casos totales; CI activo en `.github/workflows/ci.yml`).
+Última ejecución validada en local (Python 3.14, `pytest 9.2.0`): `pytest` pasa en verde, sin *warnings* (los tests de integración de Parquet aún no disponibles se omiten como `SKIPPED`; CI activo en `.github/workflows/ci.yml`).
 
 | Módulo de tests | Tests | Qué valida | Estado actual |
 | :--- | :---: | :--- | :--- |

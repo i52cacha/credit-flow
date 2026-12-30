@@ -46,8 +46,10 @@ from src.baseline import (
     DEFAULT_RANDOM_STATE,
     PreprocessorType,
     build_preprocessor,
+    compute_file_sha256,
     extract_binary_target,
     format_artifact_path,
+    get_library_versions,
     join_with_splits,
     prepare_feature_matrix,
     upsert_metrics_json,
@@ -336,7 +338,9 @@ def train_model_cv(
         "exclude_protected": exclude_protected,
         "dropped_protected_cols": dropped_protected,
         "random_state": int(random_state),
-        "early_stopping_rounds": int(early_stopping_rounds),
+        "early_stopping_rounds": int(
+            effective_cv_params.get("early_stopping_rounds", early_stopping_rounds)
+        ),
         "eval_metric": native_eval_metric,
         "params": effective_cv_params,
         "n_train_cv_rows": int(len(y_cv)),
@@ -484,6 +488,17 @@ def run_training_experiments(
     models_dir.mkdir(parents=True, exist_ok=True)
 
     rel_input_path = format_artifact_path(input_path)
+    rel_splits_path = format_artifact_path(splits_path)
+    splits_sha256 = compute_file_sha256(splits_path)
+    library_versions = get_library_versions()
+    metrics_path = models_dir / f"{tag}_metrics.json"
+    metadata = {
+        "tag": tag,
+        "input_path": rel_input_path,
+        "splits_path": rel_splits_path,
+        "splits_sha256": splits_sha256,
+        "library_versions": library_versions,
+    }
 
     results: list[dict] = []
     for model_type in models:
@@ -516,6 +531,9 @@ def run_training_experiments(
             oof_df.write_parquet(oof_path, compression="zstd", compression_level=3)
             metrics["tag"] = tag
             metrics["input_path"] = rel_input_path
+            metrics["splits_path"] = rel_splits_path
+            metrics["splits_sha256"] = splits_sha256
+            metrics["library_versions"] = library_versions
             metrics["oof_path"] = format_artifact_path(oof_path)
 
             if final_pipeline is not None:
@@ -530,6 +548,14 @@ def run_training_experiments(
                 metrics["holdout_path"] = format_artifact_path(holdout_path)
 
             results.append(metrics)
+            # Solo el primer experimento puede sobrescribir; los siguientes se acumulan
+            upsert_metrics_json(
+                metrics_path=metrics_path,
+                new_experiments=[metrics],
+                metadata=metadata,
+                overwrite=overwrite_metrics and len(results) == 1,
+            )
+            logger.info("Métricas guardadas en %s", metrics_path)
             logger.info(
                 "RESUMEN [%s | %s | %s] -> OOF ROC-AUC=%.5f | PR-AUC=%.5f | Brier=%.5f",
                 tag,
@@ -543,14 +569,6 @@ def run_training_experiments(
             del oof_df, final_pipeline, holdout_df
             gc.collect()
 
-    metrics_path = models_dir / f"{tag}_metrics.json"
-    upsert_metrics_json(
-        metrics_path=metrics_path,
-        new_experiments=results,
-        metadata={"tag": tag, "input_path": rel_input_path},
-        overwrite=overwrite_metrics,
-    )
-    logger.info("Métricas guardadas en %s", metrics_path)
     return results
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -19,7 +20,7 @@ EXPECTED_TRAIN_ROWS: int = 307_511
 SENTINEL_DAYS_EMPLOYED: int = 365_243
 
 # Regex estricta para nombres compatibles con LightGBM/XGBoost
-VALID_COL_REGEX = re.compile(r"^[A-Z0-9_]+$")
+VALID_COL_REGEX = re.compile(r"[A-Z][A-Z0-9_]*")  # usar siempre con fullmatch
 
 # Rutas estándar de entrega de Fase 1
 PROCESSED_DIR = Path("data/processed")
@@ -279,6 +280,12 @@ def validate_role_dataframe(
         errors.append(
             f"[{role}] Supera el máximo de {EXPECTED_TRAIN_ROWS} filas ({len(df)})."
         )
+    if valid_ids is None and role in ("rol2", "rol3"):
+        warnings.warn(
+            f"[{role}] valid_ids=None: no se comprueban IDs huérfanos frente a rol1/train.",
+            UserWarning,
+            stacklevel=2,
+        )
     if valid_ids is not None:
         orphan_ids = set(df[PRIMARY_KEY].dropna().tolist()) - set(valid_ids)
         if orphan_ids:
@@ -307,7 +314,13 @@ def validate_role_dataframe(
 
     # 4. Convención de nombres y prefijos
     feature_cols = [c for c in df.columns if c not in (PRIMARY_KEY, TARGET_COL)]
-    bad_names = [c for c in feature_cols if not VALID_COL_REGEX.match(str(c))]
+    non_str_names = [c for c in feature_cols if not isinstance(c, str)]
+    if non_str_names:
+        errors.append(
+            f"[{role}] Nombres de columna que no son str: {non_str_names[:5]}"
+        )
+    str_cols = [c for c in feature_cols if isinstance(c, str)]
+    bad_names = [c for c in str_cols if not VALID_COL_REGEX.fullmatch(c)]
     if bad_names:
         errors.append(
             f"[{role}] Nombres no conformes a UPPER_SNAKE_CASE ASCII: {bad_names[:5]}"
@@ -316,13 +329,13 @@ def validate_role_dataframe(
     if contract.allow_raw_app_cols:
         bad_prefix = [
             c
-            for c in feature_cols
+            for c in str_cols
             if not c.startswith(contract.allowed_prefixes)
             and c not in RAW_APPLICATION_TRAIN_COLS
         ]
     else:
         bad_prefix = [
-            c for c in feature_cols if not c.startswith(contract.allowed_prefixes)
+            c for c in str_cols if not c.startswith(contract.allowed_prefixes)
         ]
     if bad_prefix:
         errors.append(

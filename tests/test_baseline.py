@@ -580,6 +580,85 @@ def test_upsert_metrics_json_raises_on_conflicting_input_path(tmp_path: Path) ->
     assert len(overwritten["experiments"]) == 1
 
 
+def test_upsert_metrics_json_replaces_same_key_and_serializes_numpy_and_path(
+    tmp_path: Path,
+) -> None:
+    metrics_path = tmp_path / "m.json"
+    upsert_metrics_json(
+        metrics_path,
+        [{"model": "lgbm", "variant": "with_protected", "oof_roc_auc": 0.7}],
+        metadata={"tag": "v1"},
+    )
+    payload = upsert_metrics_json(
+        metrics_path,
+        [
+            {
+                "model": "lgbm",
+                "variant": "with_protected",
+                "oof_roc_auc": 0.8,
+                "n": np.int64(3),
+                "p": Path("a") / "b.parquet",
+            },
+            {"model": "xgb", "variant": "with_protected"},
+        ],
+        metadata={"tag": "v1"},
+    )
+    saved = json.loads(metrics_path.read_text(encoding="utf-8"))
+    assert saved["experiments"][0]["oof_roc_auc"] == 0.8
+    assert [(e["model"], e["variant"]) for e in saved["experiments"]] == [
+        ("lgbm", "with_protected"),
+        ("xgb", "with_protected"),
+    ]
+    assert saved["experiments"][0]["n"] == 3
+    assert saved["experiments"][0]["p"] == "a/b.parquet"
+    assert [p.name for p in tmp_path.iterdir()] == ["m.json"]
+
+
+def test_upsert_metrics_json_blocks_replacing_holdout_without_overwrite(tmp_path: Path) -> None:
+    metrics_path = tmp_path / "m.json"
+    frozen = {"model": "lgbm", "variant": "with_protected", "holdout": {"roc_auc": 0.75}}
+    upsert_metrics_json(metrics_path, [frozen], metadata={"tag": "v1"})
+
+    with pytest.raises(ValueError, match="holdout"):
+        upsert_metrics_json(
+            metrics_path,
+            [{"model": "lgbm", "variant": "with_protected", "oof_roc_auc": 0.9}],
+            metadata={"tag": "v1"},
+        )
+    assert json.loads(metrics_path.read_text(encoding="utf-8"))["experiments"] == [frozen]
+
+    payload = upsert_metrics_json(
+        metrics_path,
+        [{"model": "lgbm", "variant": "with_protected", "oof_roc_auc": 0.9}],
+        metadata={"tag": "v1"},
+        overwrite=True,
+    )
+    assert "holdout" not in payload["experiments"][0]
+
+
+def test_upsert_metrics_json_conflicts_on_splits_sha256_and_tolerates_missing_input_path(
+    tmp_path: Path,
+) -> None:
+    metrics_path = tmp_path / "m.json"
+    upsert_metrics_json(
+        metrics_path,
+        [{"model": "lgbm", "variant": "with_protected"}],
+        metadata={"tag": "v1", "splits_sha256": "aaa"},
+    )
+    with pytest.raises(ValueError, match="Conflicto de splits_sha256"):
+        upsert_metrics_json(
+            metrics_path,
+            [{"model": "xgb", "variant": "with_protected"}],
+            metadata={"tag": "v1", "splits_sha256": "bbb"},
+        )
+
+    # JSON previo sin input_path: no hay conflicto
+    payload = upsert_metrics_json(
+        metrics_path,
+        [{"model": "xgb", "variant": "with_protected"}],
+        metadata={"tag": "v1", "input_path": "x.parquet", "splits_sha256": "aaa"},
+    )
+    assert len(payload["experiments"]) == 2
 def test_format_artifact_path_relativizes_paths_inside_repo(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
