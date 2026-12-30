@@ -195,6 +195,132 @@ def test_build_splits_file_handles_int64_primary_key(tmp_path: Path) -> None:
     assert validate_splits_dataframe(splits_df, target_df=df_int64, expected_rows=500) == []
 
 
+def test_create_splits_rejects_nulls_overflow_and_insufficient_classes() -> None:
+    df = _make_synthetic_target_df(100)
+
+    with pytest.raises(ValueError, match="nulos"):
+        create_splits_dataframe(df.with_columns(pl.col(PRIMARY_KEY).cast(pl.Int64)).with_columns(
+            pl.when(pl.col(PRIMARY_KEY) == 100_000).then(None).otherwise(pl.col(PRIMARY_KEY))
+            .alias(PRIMARY_KEY)
+        ))
+    with pytest.raises(ValueError, match="nulos"):
+        create_splits_dataframe(df.with_columns(
+            pl.when(pl.col(PRIMARY_KEY) == 100_000).then(None).otherwise(pl.col(TARGET_COL))
+            .alias(TARGET_COL)
+        ))
+
+    overflow = df.with_columns(pl.col(PRIMARY_KEY).cast(pl.Int64)).with_columns(
+        pl.when(pl.col(PRIMARY_KEY) == 100_000)
+        .then(pl.lit(2**31, dtype=pl.Int64))
+        .otherwise(pl.col(PRIMARY_KEY))
+        .alias(PRIMARY_KEY)
+    )
+    with pytest.raises(ValueError, match="Int32"):
+        create_splits_dataframe(overflow)
+
+    one_class = df.with_columns(pl.lit(0, dtype=pl.Int8).alias(TARGET_COL))
+    with pytest.raises(ValueError, match="ambas clases"):
+        create_splits_dataframe(one_class)
+
+    single_pos = df.with_columns(
+        pl.when(pl.col(PRIMARY_KEY) == 100_000).then(1).otherwise(0).cast(pl.Int8).alias(TARGET_COL)
+    )
+    with pytest.raises(ValueError, match="al menos 2 muestras"):
+        create_splits_dataframe(single_pos)
+
+    # 10 positivos: train queda con 8 (< n_splits=10)
+    few_pos = _make_synthetic_target_df(100, positive_rate=0.10)
+    with pytest.raises(ValueError, match="clase minoritaria"):
+        create_splits_dataframe(few_pos, n_splits=10)
+
+
+def _write_train(tmp_path: Path, n_rows: int = 500) -> tuple[pl.DataFrame, Path]:
+    df = _make_synthetic_target_df(n_rows)
+    train_path = tmp_path / "application_train.parquet"
+    df.write_parquet(train_path, compression="zstd")
+    return df, train_path
+
+
+def test_build_splits_file_overwrite_and_path_guards(tmp_path: Path) -> None:
+    _, train_path = _write_train(tmp_path)
+    out_path = tmp_path / "out" / "splits.parquet"
+    kwargs = dict(train_path=train_path, expected_rows=500, max_rate_diff=0.02)
+
+    build_splits_file(output_path=out_path, **kwargs)
+    with pytest.raises(FileExistsError, match="overwrite"):
+        build_splits_file(output_path=out_path, **kwargs)
+    build_splits_file(output_path=out_path, overwrite=True, **kwargs)
+
+    with pytest.raises(ValueError, match="coincidir"):
+        build_splits_file(output_path=train_path, overwrite=True, **kwargs)
+    with pytest.raises(ValueError, match=".parquet"):
+        build_splits_file(output_path=tmp_path / "splits.csv", **kwargs)
+    with pytest.raises(ValueError, match="Número de filas"):
+        build_splits_file(
+            train_path=train_path, output_path=tmp_path / "x.parquet", expected_rows=499
+        )
+
+
+def test_build_splits_file_write_failure_leaves_no_tmp_and_keeps_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, train_path = _write_train(tmp_path)
+    out_path = tmp_path / "splits.parquet"
+    out_path.write_bytes(b"original")
+
+    def boom(self, file, *args, **kwargs):
+        Path(file).write_bytes(b"parcial")
+        raise OSError("fallo simulado")
+
+    monkeypatch.setattr(pl.DataFrame, "write_parquet", boom)
+    with pytest.raises(OSError, match="fallo simulado"):
+        build_splits_file(
+            train_path=train_path,
+            output_path=out_path,
+            expected_rows=500,
+            max_rate_diff=0.02,
+            overwrite=True,
+        )
+
+    assert out_path.read_bytes() == b"original"
+    assert [p.name for p in tmp_path.glob("*.tmp")] == []
+    assert [p.name for p in tmp_path.glob(".*.tmp")] == []
+
+
+def test_main_cli_and_deterministic_sha256(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import sys
+
+    from src import splits as splits_mod
+
+    _, train_path = _write_train(tmp_path)
+    out_path = tmp_path / "splits.parquet"
+    argv = [
+        "splits",
+        "--train-path", str(train_path),
+        "--output", str(out_path),
+        "--expected-rows", "500",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(
+        splits_mod, "build_splits_file",
+        lambda **kw: build_splits_file(**{**kw, "max_rate_diff": 0.02}),
+    )
+
+    splits_mod.main()
+    digest1 = hashlib.sha256(out_path.read_bytes()).hexdigest()
+
+    with pytest.raises(FileExistsError):
+        splits_mod.main()
+
+    monkeypatch.setattr(sys, "argv", argv + ["--overwrite"])
+    splits_mod.main()
+    digest2 = hashlib.sha256(out_path.read_bytes()).hexdigest()
+    assert digest1 == digest2
+
+
 def test_build_splits_file_raises_when_input_missing(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="convert_csv_to_parquet"):
         build_splits_file(

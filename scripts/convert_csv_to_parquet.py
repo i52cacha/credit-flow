@@ -6,7 +6,8 @@ descarga los ficheros automáticamente mediante kagglehub (dependencia opcional)
 
 from __future__ import annotations
 
-import gc
+import argparse
+import os
 import time
 from pathlib import Path
 
@@ -52,8 +53,12 @@ def optimize_schema(schema: pl.Schema) -> dict[str, pl.DataType]:
     return overrides
 
 
-def convert_all_csvs(source_dir: Path, out_dir: Path) -> None:
-    """Convierte todos los CSV válidos de source_dir a Parquet (zstd) en streaming."""
+def convert_all_csvs(source_dir: Path, out_dir: Path, overwrite: bool = False) -> None:
+    """Convierte todos los CSV válidos de source_dir a Parquet (zstd) en streaming.
+
+    Si el Parquet destino ya existe y ``overwrite`` es False, se omite. La escritura
+    es atómica (temporal ``.parquet.tmp`` + ``os.replace``).
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_files = sorted(source_dir.glob("*.csv"))
 
@@ -69,11 +74,19 @@ def convert_all_csvs(source_dir: Path, out_dir: Path) -> None:
             continue
 
         out_path = out_dir / f"{csv_path.stem}.parquet"
+        if out_path.exists() and not overwrite:
+            print(f"Omitiendo {csv_path.name}: {out_path} ya existe (usa --overwrite).\n")
+            continue
+
         start_time = time.perf_counter()
-        csv_size_mb = csv_path.stat().st_size / (1024 * 1024)
+        csv_bytes = csv_path.stat().st_size
+        if csv_bytes <= 0:
+            raise ValueError(f"El CSV {csv_path} está vacío (0 bytes).")
+        csv_size_mb = csv_bytes / (1024 * 1024)
 
         print(f"Procesando: {csv_path.name} ({csv_size_mb:.1f} MB)...")
 
+        # utf8-lossy y Float32 (ahorro de memoria) son intencionales; "XNA"/"NA" se conservan intactos.
         # 1. Inferir esquema completo sin cargar datos en RAM
         raw_schema = pl.scan_csv(
             csv_path,
@@ -82,26 +95,29 @@ def convert_all_csvs(source_dir: Path, out_dir: Path) -> None:
         ).collect_schema()
         schema_overrides = optimize_schema(raw_schema)
 
+        lazy = pl.scan_csv(
+            csv_path,
+            encoding="utf8-lossy",
+            schema=raw_schema,
+        )
+        if lazy.head(1).collect().height == 0:
+            raise ValueError(f"El CSV {csv_path} no contiene filas de datos (solo cabecera).")
+
         # 2. Reutilizar el esquema inferido, aplicar downcast y escribir en streaming
-        (
-            pl.scan_csv(
-                csv_path,
-                encoding="utf8-lossy",
-                schema=raw_schema,
-            )
-            .cast(schema_overrides)
-            .sink_parquet(
-                out_path,
+        tmp_path = out_path.with_name(out_path.name + ".tmp")
+        try:
+            lazy.cast(schema_overrides).sink_parquet(
+                tmp_path,
                 compression="zstd",
                 compression_level=3,
                 maintain_order=True,
                 row_group_size=500_000,
                 statistics=True,
             )
-        )
-
-        # 3. Liberar memoria explícitamente antes del siguiente archivo
-        gc.collect()
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
         elapsed = time.perf_counter() - start_time
         pq_size_mb = out_path.stat().st_size / (1024 * 1024)
@@ -113,9 +129,14 @@ def convert_all_csvs(source_dir: Path, out_dir: Path) -> None:
         )
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Convierte los CSV de Home Credit a Parquet.")
+    parser.add_argument(
+        "--overwrite", action="store_true", help="Sobrescribe los Parquet ya existentes."
+    )
+    args = parser.parse_args(argv)
     source_dir = resolve_source_dir()
-    convert_all_csvs(source_dir, OUT_DIR)
+    convert_all_csvs(source_dir, OUT_DIR, overwrite=args.overwrite)
 
 
 if __name__ == "__main__":

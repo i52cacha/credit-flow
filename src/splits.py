@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +28,8 @@ DEFAULT_TEST_SIZE = 0.20
 DEFAULT_N_SPLITS = 5
 DEFAULT_RANDOM_STATE = 42
 TEST_FOLD_VALUE = -1
+INT32_MIN = -(2**31)
+INT32_MAX = 2**31 - 1
 
 REQUIRED_SPLIT_COLS = (PRIMARY_KEY, "split", "fold")
 
@@ -66,6 +70,25 @@ def create_splits_dataframe(
     if invalid_targets:
         raise ValueError(f"TARGET debe ser binario {{0, 1}}; encontrados: {invalid_targets}")
 
+    class_counts = base[TARGET_COL].value_counts()
+    counts_by_class = dict(zip(class_counts[TARGET_COL].to_list(), class_counts["count"].to_list()))
+    if set(counts_by_class) != {0, 1}:
+        raise ValueError(
+            f"TARGET debe contener ambas clases {{0, 1}}; encontradas: {set(counts_by_class)}."
+        )
+    if min(counts_by_class.values()) < 2:
+        raise ValueError(
+            "Cada clase de TARGET necesita al menos 2 muestras para estratificar; "
+            f"recuentos: {counts_by_class}."
+        )
+
+    pk_min, pk_max = base[PRIMARY_KEY].min(), base[PRIMARY_KEY].max()
+    if pk_min < INT32_MIN or pk_max > INT32_MAX:
+        raise ValueError(
+            f"'{PRIMARY_KEY}' excede el rango Int32 [{INT32_MIN}, {INT32_MAX}]: "
+            f"min={pk_min}, max={pk_max}."
+        )
+
     # Ordenar por clave primaria garantiza determinismo independiente del orden de entrada
     base = base.sort(PRIMARY_KEY)
     n_rows = base.height
@@ -79,6 +102,13 @@ def create_splits_dataframe(
         stratify=y,
         random_state=random_state,
     )
+
+    min_train_class = int(np.bincount(y[idx_train], minlength=2).min())
+    if min_train_class < n_splits:
+        raise ValueError(
+            f"La clase minoritaria en train tiene {min_train_class} muestras, "
+            f"menos que n_splits={n_splits}; no se puede aplicar StratifiedKFold."
+        )
 
     splits = np.full(n_rows, "test", dtype=object)
     splits[idx_train] = "train"
@@ -252,18 +282,38 @@ def build_splits_file(
     random_state: int = DEFAULT_RANDOM_STATE,
     expected_rows: int | None = EXPECTED_TRAIN_ROWS,
     max_rate_diff: float = 0.005,
+    overwrite: bool = False,
 ) -> pl.DataFrame:
     """Lee SK_ID_CURR y TARGET en Polars, genera splits.parquet y registra el resumen."""
+    train_path = Path(train_path)
+    output_path = Path(output_path)
+    if output_path.suffix != ".parquet":
+        raise ValueError(f"La ruta de salida debe tener sufijo .parquet: {output_path}")
+    if output_path.resolve() == train_path.resolve():
+        raise ValueError("La ruta de salida no puede coincidir con la ruta de entrada (train_path).")
     if not train_path.exists():
         raise FileNotFoundError(
             f"No existe {train_path}. Ejecuta primero: python scripts/convert_csv_to_parquet.py"
         )
+    if output_path.exists() and not overwrite:
+        raise FileExistsError(
+            f"Ya existe {output_path}. Usa overwrite=True (--overwrite) para sobrescribirlo."
+        )
 
     logger.info("Leyendo claves y target desde %s ...", train_path)
     df_raw = pl.read_parquet(train_path, columns=[PRIMARY_KEY, TARGET_COL])
+    if expected_rows is not None and df_raw.height != expected_rows:
+        raise ValueError(
+            f"Número de filas incorrecto en {train_path}: {df_raw.height} (esperado: {expected_rows})."
+        )
     if not df_raw[PRIMARY_KEY].dtype.is_integer():
         raise ValueError(
             f"'{PRIMARY_KEY}' en {train_path} debe ser entero (recibido: {df_raw[PRIMARY_KEY].dtype})."
+        )
+    pk_min, pk_max = df_raw[PRIMARY_KEY].min(), df_raw[PRIMARY_KEY].max()
+    if pk_min is not None and (pk_min < INT32_MIN or pk_max > INT32_MAX):
+        raise ValueError(
+            f"'{PRIMARY_KEY}' en {train_path} excede el rango Int32 [{INT32_MIN}, {INT32_MAX}]."
         )
     df_target = df_raw.with_columns(pl.col(PRIMARY_KEY).cast(pl.Int32))
 
@@ -286,7 +336,17 @@ def build_splits_file(
         raise ValueError("Falló la validación de splits:\n  - " + "\n  - ".join(errors))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    splits_df.write_parquet(output_path, compression="zstd", compression_level=3)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=output_path.parent, prefix=f".{output_path.name}.", suffix=".tmp"
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        splits_df.write_parquet(tmp_path, compression="zstd", compression_level=3)
+        os.replace(tmp_path, output_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
     summary = (
         splits_df.join(df_target, on=PRIMARY_KEY, how="inner")
@@ -319,6 +379,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--test-size", type=float, default=DEFAULT_TEST_SIZE)
     parser.add_argument("--n-splits", type=int, default=DEFAULT_N_SPLITS)
     parser.add_argument("--random-state", type=int, default=DEFAULT_RANDOM_STATE)
+    parser.add_argument("--expected-rows", type=int, default=EXPECTED_TRAIN_ROWS)
+    parser.add_argument("--overwrite", action="store_true", help="Sobrescribe el splits existente.")
     return parser.parse_args()
 
 
@@ -335,6 +397,8 @@ def main() -> None:
         test_size=args.test_size,
         n_splits=args.n_splits,
         random_state=args.random_state,
+        expected_rows=args.expected_rows,
+        overwrite=args.overwrite,
     )
 
 
