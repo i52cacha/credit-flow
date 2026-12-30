@@ -67,7 +67,7 @@ credit-flow/
 Requisitos: **Python 3.14** (recomendado mediante `venv` o `conda create -n entorno_creditflow python=3.14`).
 
 ```bash
-git clone [https://github.com/i52cacha/credit-flow.git](https://github.com/i52cacha/credit-flow.git)
+git clone https://github.com/i52cacha/credit-flow.git
 cd credit-flow
 python -m venv .venv
 source .venv/bin/activate      # macOS / Linux
@@ -134,7 +134,7 @@ Cada integrante trabaja en paralelo sobre sus tablas y exporta su entrega en `da
 
 1. **Clave primaria:** `SK_ID_CURR` presente, sin nulos y estrictamente único (1 fila por solicitud).
 2. **Cardinalidad:** `features_rol1.parquet` y `master_table.parquet` deben tener exactamente **307.511 filas**. Solo `rol1` puede incluir `TARGET`.
-3. **Nombres:** `UPPER_SNAKE_CASE` ASCII (`^[A-Z0-9_]+$`), sin duplicados y con el prefijo asignado al rol.
+3. **Nombres:** `UPPER_SNAKE_CASE` ASCII (`^[A-Z][A-Z0-9_]*$`), sin duplicados y con el prefijo asignado al rol.
 4. **Tipos y limpieza:** flotantes en `float32`, cero infinitos (`±inf → NaN`), sin columnas constantes y sin imputación global (los `NaN` se gestionan en pipeline por fold para evitar *data leakage*).
 5. **Anti-leakage y centinelas:** filtros temporales estrictos (`DAYS_CREDIT <= 0`, `MONTHS_BALANCE <= 0`, `DAYS_INSTALMENT <= 0`) y sustitución de `DAYS_EMPLOYED == 365243` por `NaN` + flag `APP_DAYS_EMPLOYED_ANOM`.
 

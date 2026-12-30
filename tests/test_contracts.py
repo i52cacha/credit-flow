@@ -17,6 +17,9 @@ from src.contracts import (
 )
 from src.splits import DEFAULT_TRAIN_PATH
 
+# Los tests unitarios validan otras reglas; el warning de valid_ids=None se prueba aparte.
+pytestmark = pytest.mark.filterwarnings("ignore:.*valid_ids=None:UserWarning")
+
 
 # =============================================================================
 # Fixtures sintéticos (ejecutables en CI sin necesidad de descargar Kaggle)
@@ -244,6 +247,49 @@ def test_rejects_unsupported_dtypes_without_crashing() -> None:
     assert any("tipos no soportados" in e for e in errors)
     for bad_col in ("BUR_DATE", "BUR_MIXED_OBJ", "BUR_LIST_OBJ", "BUR_INT_CAT"):
         assert any(bad_col in e for e in errors)
+
+
+@pytest.mark.parametrize("bad_name", ["BUR_A\n", "123", "___", "BUR-X", "_BUR"])
+def test_rejects_invalid_column_names_with_fullmatch(bad_name: str) -> None:
+    df2 = _make_valid_rol2()
+    df2[bad_name] = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    errors = validate_role_dataframe(df2, "rol2", valid_ids=df2[PRIMARY_KEY])
+    assert any("UPPER_SNAKE_CASE ASCII" in e for e in errors)
+
+
+def test_rejects_non_str_column_name_without_crashing() -> None:
+    df2 = _make_valid_rol2()
+    df2[7] = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    errors = validate_role_dataframe(df2, "rol2", valid_ids=df2[PRIMARY_KEY])
+    assert any("no son str" in e for e in errors)
+
+
+@pytest.mark.parametrize("role,maker", [("rol2", _make_valid_rol2), ("rol3", _make_valid_rol3)])
+def test_warns_when_valid_ids_is_none_for_satellites(role: str, maker) -> None:
+    with pytest.warns(UserWarning, match="valid_ids=None"):
+        validate_role_dataframe(maker(), role)
+
+
+def test_rejects_same_length_but_different_ids() -> None:
+    df2 = _make_valid_rol2()
+    errors = validate_role_dataframe(df2, "rol2", valid_ids=[1, 2, 3, 4])
+    assert any("inexistentes en train" in e for e in errors)
+
+
+@pytest.mark.parametrize(
+    "series",
+    [
+        pd.Series([0.5, pd.NA, np.inf, 1.0], dtype="Float32"),
+        pd.Series([0.5, pd.NA, -np.inf, 1.0], dtype="Float64"),
+        pd.Series([0.5, None, np.inf, 1.0], dtype=pd.ArrowDtype(pa.float32())),
+    ],
+    ids=["Float32", "Float64", "Arrow-float32"],
+)
+def test_rejects_inf_in_nullable_and_arrow_floats(series: pd.Series) -> None:
+    df2 = _make_valid_rol2()
+    df2["BUR_INF"] = series
+    errors = validate_role_dataframe(df2, "rol2", valid_ids=df2[PRIMARY_KEY])
+    assert any("±inf" in e and "BUR_INF" in e for e in errors)
 
 
 # =============================================================================

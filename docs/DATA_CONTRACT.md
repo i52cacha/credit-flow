@@ -2,7 +2,7 @@
 
 Este documento define las reglas obligatorias que deben cumplir las tablas intermedias generadas por cada integrante antes de ensamblar el Tablón Maestro (`data/processed/master_table.parquet`).
 
-> **Fuente de verdad técnica:** Toda regla descrita aquí está implementada en [`src/contracts.py`](../src/contracts.py) y validada automáticamente por [`tests/test_contracts.py`](../tests/test_contracts.py). Ninguna entrega se considera válida hasta pasar `pytest` en verde.
+> **Fuente de verdad técnica:** Las reglas de la sección 2 marcadas como «verificadas automáticamente» están implementadas en [`src/contracts.py`](../src/contracts.py) y probadas en [`tests/test_contracts.py`](../tests/test_contracts.py); las «convenciones de dominio» (sección 3) se revisan en notebooks y Pull Requests. Ninguna entrega se considera válida hasta pasar `pytest` en verde.
 
 ---
 
@@ -21,12 +21,12 @@ Todos los scripts deben leer las tablas base desde `data/interim/*.parquet` (nun
 
 ---
 
-## 2. Reglas de esquema y calidad (obligatorias)
+## 2. Reglas verificadas automáticamente (`src/contracts.py`)
 
 ### 2.1 Clave primaria (`SK_ID_CURR`)
 * Presente en todas las entregas.
 * Tipo entero (`int32` recomendado), **cero nulos** y **estrictamente única** (granularidad: 1 fila = 1 solicitud).
-* En `rol2` y `rol3`, todos los `SK_ID_CURR` deben existir en `application_train.parquet` (cero IDs huérfanos).
+* En `rol2` y `rol3`, todos los `SK_ID_CURR` deben existir en `features_rol1.parquet` (cero IDs huérfanos). Esta comprobación es condicional: solo se ejecuta si se pasa `valid_ids` a `validate_role_dataframe()`; sin él se emite un `UserWarning` y no se detectan huérfanos.
 
 ### 2.2 Variable objetivo (`TARGET`)
 * **Exclusiva de `features_rol1.parquet`** (y del `master_table.parquet` resultante).
@@ -34,7 +34,7 @@ Todos los scripts deben leer las tablas base desde `data/interim/*.parquet` (nun
 * Valores binarios `{0, 1}` en tipo `int8`, sin nulos.
 
 ### 2.3 Nomenclatura de columnas
-* Formato estricto **`UPPER_SNAKE_CASE` ASCII**: debe cumplir la expresión regular `^[A-Z0-9_]+$`.
+* Formato estricto **`UPPER_SNAKE_CASE` ASCII**: debe cumplir `re.fullmatch(r"[A-Z][A-Z0-9_]*", nombre)` (empieza por letra; rechaza `\n`, `123` o `___`) y ser de tipo `str`.
   * Sin espacios, tildes, `Ñ`, símbolos (`€`, `%`, `/`, `-`, `.`) ni minúsculas.
   * Ejemplo válido: `BUR_AMT_CREDIT_SUM_MEAN`.
   * Ejemplo inválido: `bur_crédito_mean`, `BUR-SUM`, `AMT CREDIT`.
@@ -59,13 +59,27 @@ Todos los scripts deben leer las tablas base desde `data/interim/*.parquet` (nun
 * **Cero valores infinitos:** cualquier `+inf` o `-inf` (habitual al dividir por cero en ratios) debe reemplazarse por `NaN`/`null`.
 * **Cero columnas constantes:** no exportar columnas con un único valor único (varianza cero) o 100 % nulas.
 
+### 2.6 Dtypes admitidos y rechazados
+
+`validate_role_dataframe` acepta: enteros, booleanos (NumPy y nullable `boolean`), `float32` (NumPy, `Float32` o Arrow `float32`), `string`/`StringDtype`/Arrow string, `object` solo con strings (o vacío) y `Categorical` con categorías `str`.
+Rechaza: `float64` (NumPy, `Float64` o Arrow), cualquier flotante con `±inf`, `object` con tipos mixtos/listas/decimales/booleanos con nulos, fechas y `Categorical` con categorías no `str`.
+
+> **Polars 2.2.0 → `pd.read_parquet()` (pandas 3.1.2):** el dtype que valida el contrato es el que llega a pandas, no el de Polars.
+> * `pl.Int32` con nulos llega como `float64` → rechazado.
+> * `pl.Boolean` con nulos llega como `object` (`infer=boolean`) → rechazado.
+> * `pl.Decimal` y `pl.Null` llegan como `object` → rechazados.
+> * `pl.Enum`/`pl.Categorical` de strings llegan como `CategoricalDtype` (`categories_dtype=str`) → admitidos.
+>
+> Por tanto, en Polars castea los enteros/booleanos con nulos a `pl.Float32`, o elimina los nulos (p. ej. `pl.Int8`), antes de guardar el Parquet.
+
 ---
 
-## 3. Reglas anti-leakage y saneamiento de dominio
+## 3. Convenciones de dominio (a cumplir en notebooks y PRs)
 
+Estas reglas son, en general, convenciones de dominio que **no** se verifican automáticamente y se revisan en notebooks y Pull Requests. Excepciones **verificadas automáticamente en `src/contracts.py`**: el saneamiento del centinela `365243` (punto 3) y la presencia de `CODE_GENDER`/`DAYS_BIRTH` en `rol1` (punto 5).
 1. **Sin imputación global:** No rellenar `NaN`/`null` con medias, medianas ni modas calculadas sobre todo el dataset antes del split. Los nulos se conservan tal cual (LightGBM/XGBoost los gestionan de forma nativa y los modelos lineales imputan dentro de cada fold en `Pipeline`).
 2. **Sin Target Encoding ni escalado global:** Cualquier transformación supervisada o dependiente de distribución se calcula exclusivamente dentro del bucle de validación cruzada (`StratifiedKFold(5)`).
-3. **Centinela `365243` en fechas relativas (Rol 1):**
+3. **Centinela `365243` en fechas relativas (Rol 1)** *(verificado automáticamente en `src/contracts.py`)*:
    * En `application_train`, `DAYS_EMPLOYED == 365243` (~1.000 años en el futuro) es un valor centinela para pensionistas/desempleados. Debe sustituirse por `NaN` y crear el indicador binario `APP_DAYS_EMPLOYED_ANOM` (`int8`).
    * En `previous_application`, sustituir igualmente `365243` por `NaN` en las columnas `DAYS_FIRST_DRAWING`, `DAYS_FIRST_DUE`, `DAYS_LAST_DUE_1ST_VERSION`, `DAYS_LAST_DUE` y `DAYS_TERMINATION`.
 4. **Filtros temporales causales:** Antes de agregar historiales, descartar registros inconsistentes posteriores a la solicitud actual:
@@ -73,7 +87,7 @@ Todos los scripts deben leer las tablas base desde `data/interim/*.parquet` (nun
    * `bureau_balance`: `MONTHS_BALANCE <= 0`
    * `installments_payments`: `DAYS_INSTALMENT <= 0`
    * `POS_CASH_balance` y `credit_card_balance`: `MONTHS_BALANCE <= 0`
-5. **Atributos sensibles (metadatos para auditoría EU AI Act):**
+5. **Atributos sensibles (metadatos para auditoría EU AI Act)** *(presencia de `CODE_GENDER`/`DAYS_BIRTH` en `rol1` verificada automáticamente en `src/contracts.py`; la política de exclusión es convención de dominio)*:
    * Columnas como `CODE_GENDER` y `DAYS_BIRTH` (`REQUIRED_AUDIT_COLS_ROL1` en `src/contracts.py`) deben conservarse siempre en `features_rol1.parquet` para no perder los metadatos necesarios en la auditoría *Fairness* de **Rol 3 (`T14`)**.
    * La política sobre qué atributos sensibles o posibles *proxies* excluir o mitigar durante el entrenamiento queda pendiente del cierre de **ADR-003** junto al equipo y **Rol 3 (`T14`)** (el pipeline de modelado soporta su exclusión configurable sin alterar los Parquet de Fase 1).
 
@@ -122,6 +136,7 @@ df.to_parquet(
     "data/processed/features_rol2.parquet",
     index=False,
     compression="zstd",
+    compression_level=3,
 )
 ```
 
@@ -134,12 +149,14 @@ Antes de compartir tu Parquet con el equipo o abrir una Pull Request con tu scri
 1. **Validación rápida desde Python:**
    ```python
    import pandas as pd
-   from src.contracts import validate_role_dataframe
+   from src.contracts import PRIMARY_KEY, validate_role_dataframe
 
+   valid_ids = pd.read_parquet("data/processed/features_rol1.parquet", columns=[PRIMARY_KEY])[PRIMARY_KEY]
    df = pd.read_parquet("data/processed/features_rol2.parquet")
-   errors = validate_role_dataframe(df, role="rol2")
+   errors = validate_role_dataframe(df, role="rol2", valid_ids=valid_ids)
    assert not errors, errors
    ```
+   Sin `valid_ids`, `rol2`/`rol3` emiten un `UserWarning` y no se detectan IDs huérfanos.
 
 2. **Validación completa con `pytest`:**
    ```bash

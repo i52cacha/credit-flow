@@ -139,6 +139,89 @@ def test_train_model_cv_never_leaks_holdout_even_with_fit_final(model_type: str)
 
 
 @pytest.mark.parametrize("model_type", ["lgbm", "xgb"])
+def test_train_model_cv_never_leaks_holdout_with_evaluate_holdout(model_type: str) -> None:
+    """Con evaluate_holdout=True, corromper el hold-out solo altera la clave 'holdout'."""
+    df_master, df_splits = _make_synthetic_master(400)
+    fast_params = {"n_estimators": 60, "learning_rate": 0.1}
+    kwargs = dict(
+        model_type=model_type,
+        early_stopping_rounds=15,
+        fit_final=True,
+        evaluate_holdout=True,
+        params_override=fast_params,
+        n_jobs=1,
+    )
+    oof_a, metrics_a, pipe_a, hold_a = train_model_cv(df_master, df_splits, **kwargs)
+
+    test_ids = df_splits.filter(pl.col("split") == "test")[PRIMARY_KEY].to_list()
+    train_ids = df_splits.filter(pl.col("split") == "train")[PRIMARY_KEY].to_list()
+    is_test = pl.col(PRIMARY_KEY).is_in(test_ids)
+    df_corrupted = df_master.with_columns(
+        pl.when(is_test).then(1 - pl.col(TARGET_COL)).otherwise(pl.col(TARGET_COL)).alias(TARGET_COL),
+        pl.when(is_test).then(pl.lit(999_999.0, dtype=pl.Float32)).otherwise(pl.col("EXT_SOURCE_2")).alias("EXT_SOURCE_2"),
+        pl.when(is_test).then(pl.lit("CORRUPTED_CAT")).otherwise(pl.col("NAME_CONTRACT_TYPE")).alias("NAME_CONTRACT_TYPE"),
+    )
+    oof_b, metrics_b, pipe_b, hold_b = train_model_cv(df_corrupted, df_splits, **kwargs)
+
+    assert hold_a is not None and hold_b is not None
+    assert "holdout" in metrics_a and "holdout" in metrics_b
+    assert oof_a.equals(oof_b)
+    assert {k: v for k, v in metrics_a.items() if k != "holdout"} == {
+        k: v for k, v in metrics_b.items() if k != "holdout"
+    }
+
+    sample_df = df_master.filter(pl.col(PRIMARY_KEY).is_in(train_ids)).head(25)
+    X_sample, _, _, _ = prepare_feature_matrix(sample_df, exclude_protected=False)
+    np.testing.assert_allclose(
+        pipe_a.predict_proba(X_sample)[:, 1],
+        pipe_b.predict_proba(X_sample)[:, 1],
+        rtol=0.0,
+        atol=1e-7,
+    )
+
+
+def test_run_training_experiments_traceability_effective_es_and_numpy_params(
+    tmp_path: Path,
+) -> None:
+    """Registra splits/versiones, early_stopping efectivo y tolera np.int64 en params."""
+    df_master, df_splits = _make_synthetic_master(300)
+    input_path = tmp_path / "master_table.parquet"
+    splits_path = tmp_path / "splits.parquet"
+    models_dir = tmp_path / "models"
+    df_master.write_parquet(input_path, compression="zstd")
+    df_splits.write_parquet(splits_path, compression="zstd")
+
+    results = run_training_experiments(
+        input_path=input_path,
+        splits_path=splits_path,
+        tag="trace",
+        models=("xgb",),
+        variants=(False, True),
+        oof_dir=tmp_path / "processed",
+        models_dir=models_dir,
+        early_stopping_rounds=10,
+        params_by_model={
+            "xgb": {
+                "n_estimators": np.int64(20),
+                "learning_rate": 0.1,
+                "early_stopping_rounds": np.int64(7),
+            }
+        },
+        n_jobs=1,
+    )
+    assert all(r["early_stopping_rounds"] == 7 for r in results)
+
+    saved = json.loads((models_dir / "trace_metrics.json").read_text(encoding="utf-8"))
+    assert len(saved["experiments"]) == 2
+    assert len(saved["splits_sha256"]) == 64
+    assert set(saved["library_versions"]) == {"sklearn", "lightgbm", "xgboost", "polars", "pandas"}
+    for exp in saved["experiments"]:
+        assert exp["splits_sha256"] == saved["splits_sha256"]
+        assert exp["splits_path"] == saved["splits_path"]
+        assert exp["params"]["n_estimators"] == 20
+
+
+@pytest.mark.parametrize("model_type", ["lgbm", "xgb"])
 @pytest.mark.parametrize("exclude_protected", [False, True])
 def test_train_model_cv_schema_metrics_and_protected_toggle(
     model_type: str,
